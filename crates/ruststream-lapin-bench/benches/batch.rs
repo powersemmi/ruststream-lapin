@@ -6,7 +6,8 @@
     unused_qualifications,
     unreachable_pub,
     clippy::must_use_candidate,
-    clippy::needless_pass_by_value
+    clippy::needless_pass_by_value,
+    clippy::significant_drop_tightening
 )]
 //! Consuming in batches of 64: the crate assembles the batch on the client, hands the handler a
 //! slice, and the runtime settles every delivery in it.
