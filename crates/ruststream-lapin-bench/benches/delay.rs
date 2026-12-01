@@ -6,7 +6,8 @@
     unused_qualifications,
     unreachable_pub,
     clippy::must_use_candidate,
-    clippy::needless_pass_by_value
+    clippy::needless_pass_by_value,
+    clippy::significant_drop_tightening
 )]
 //! The consume scenario on a queue that declares a native delay: the subscription carries
 //! `Delay::dlx_ttl`, and the handler acks every delivery, so no delayed retry is ever published.
