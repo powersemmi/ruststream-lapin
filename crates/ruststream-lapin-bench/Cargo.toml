@@ -27,7 +27,7 @@ testing = ["ruststream-lapin/testing"]
 # The code-cost benchmarks (`consume`, `reply`, `batch`, `delay`): callgrind and DHAT through
 # gungraun, at the release the core pins. `just bench-code` installs the runner of the same
 # release.
-gungraun = "=0.20.0"
+gungraun = "=0.20.1"
 ruststream-lapin.workspace = true
 ruststream = { workspace = true, features = ["macros", "json"] }
 lapin.workspace = true
