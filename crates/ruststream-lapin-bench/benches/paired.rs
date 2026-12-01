@@ -6,8 +6,7 @@
     unused_qualifications,
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::significant_drop_tightening
+    clippy::cast_sign_loss
 )]
 //! What this crate, and then the runtime above it, cost over the `lapin` client they wrap.
 //!
