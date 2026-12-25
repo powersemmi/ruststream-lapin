@@ -55,9 +55,10 @@ RabbitMQ 的[确认指南](https://www.rabbitmq.com/docs/confirms)说明了每�
 ## 信道事务 {/* #channel-transactions */}
 
 [`ServerTxPublish`](../components/transactions/server-tx-publish.md) 通过 `Publish::default().server_tx()` 获得，它改用 AMQP 信道事务。
-一个事务中的消息在 `commit` 时一起变得可见，`commit` 是一次与服务器的同步往返。
+一个事务中的消息在服务器上等待，直到 `commit`，而 `commit` 是一次同步往返。
 发布者确认更快，能覆盖大多数情况。
-当消费者绝不能看到一组消息的一半时，例如一笔转账的两边，就用信道事务。
+当一组消息应由服务器保留到提交时，例如一笔转账的两边，就用信道事务。
+RabbitMQ 不保证提交的原子性：中途失败的提交可能已经发布了其中一部分消息。
 
 约束为 `Out<impl TransactionalPublisher>` 的处理器无需改动就能挂载在任一策略上。
 用 `owned_transaction` 打开的 [`ConfirmsTransaction`](../components/transactions/confirms-transaction.md) 拥有自己的缓冲区，而不是借用发布者：可以同时打开多个，各自独立提交。

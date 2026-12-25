@@ -1,4 +1,4 @@
-//! AMQP channel transactions: both legs of a transfer become visible at commit, or neither does.
+//! AMQP channel transactions: both legs of a transfer wait on the server until the commit.
 //!
 //! ```text
 //! cargo test --example lapin_transactions_server_tx --features testing
@@ -55,6 +55,8 @@ async fn book(
             .await
             .is_err()
         {
+            // The transaction stays open on the publisher until it is settled.
+            let _ = scope.abort().await;
             return HandlerOutcome::retry();
         }
     }
