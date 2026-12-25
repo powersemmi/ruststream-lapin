@@ -19,7 +19,7 @@ The guarantee is a property of the [publish policy](../components/publishing/ind
 | [`ServerTxPublish`](../components/transactions/server-tx-publish.md) | `ServerTxPublish` | the channel transaction commits |
 
 The example is an orders service.
-It turns an order into one shipment per parcel, all of them or none, and books a courier for each shipment, an expedited one ahead of the rest.
+It turns an order into one shipment per parcel, published in one transaction, and books a courier for each shipment, an expedited one ahead of the rest.
 
 ## Confirmed transactions
 
@@ -43,6 +43,7 @@ It turns an order into one shipment per parcel, all of them or none, and books a
 `commit` publishes them and resolves once RabbitMQ has confirmed each one.
 A parcel without a description aborts the scope, and no shipment of that order leaves.
 A commit that fails returns an error, and the order can be delivered again and packed again.
+Shipments sent before the failure stay published, so their consumers expect duplicates.
 
 RabbitMQ confirms a message once it has taken responsibility for it: written to disk for a persistent message on a durable queue, accepted by a quorum queue's majority.
 RabbitMQ's [confirms guide](https://www.rabbitmq.com/docs/confirms) describes when each message is confirmed.

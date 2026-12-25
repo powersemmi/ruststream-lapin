@@ -10,7 +10,8 @@ import TabItem from '@theme/TabItem';
 
 A handler bounded `Out<impl TransactionalPublisher>` opens a transaction scope with `begin`, publishes through it, and ends it with `commit` or `abort`.
 
-The scope's publishes become visible together at `commit`, and `abort` discards them.
+The scope's publishes wait until `commit`, and `abort` discards them.
+A commit is not atomic: one that fails may have published a part of them.
 The handler names the capability, [`TransactionalPublisher`](api:ruststream::TransactionalPublisher), and the mount site names the policy that provides it.
 [`ConfirmsPublish`](./confirms-publish.md), `TransactionalPublish` in the prelude, buffers in the client and commits by awaiting a broker confirm for every message.
 [`ServerTxPublish`](./server-tx-publish.md) runs an AMQP channel transaction on the server.
