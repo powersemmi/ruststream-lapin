@@ -1079,7 +1079,7 @@ async fn batches_are_capped_by_the_size_the_stream_is_opened_with() {
 
     let mut sizes = Vec::new();
     let mut payloads: Vec<Vec<u8>> = Vec::new();
-    let mut stream = Box::pin(subscriber.batches(nonzero!(2)));
+    let mut stream = std::pin::pin!(subscriber.batches(nonzero!(2)));
     while payloads.len() < 5 {
         let batch = timeout_future(WAIT, batches::next_batch(stream.as_mut()))
             .await
