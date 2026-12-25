@@ -121,5 +121,5 @@ A service publishes outside a handler too, for example from an HTTP endpoint, th
 
 The tests in the example file check that an order ships every parcel, that a bad parcel ships none, and which properties each pickup carries, read with `tb.out::<Pickups>()`.
 The in-process RabbitMQ buffers a transaction until it commits and frames each message as a server would.
-What a confirm means and the atomicity of a channel transaction are the server's, so they belong to a [live test](../components/testing/live.md).
+What a confirm means and what a failed channel transaction leaves published are up to the server, so they belong to a [live test](../components/testing/live.md).
 [Testing a RabbitMQ service](testing.md) covers the harness.
