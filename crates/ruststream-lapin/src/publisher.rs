@@ -11,13 +11,17 @@
 )]
 
 use std::future::ready;
+use std::mem::replace;
 #[cfg(feature = "testing")]
 use std::mem::take;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use bytes::Bytes;
+use futures::FutureExt;
 use lapin::options::{BasicPublishOptions, ConfirmSelectOptions};
-use lapin::{BasicProperties, Channel};
+use lapin::protocol::AMQPErrorKind;
+use lapin::protocol::constants::REPLY_SUCCESS;
+use lapin::{BasicProperties, Channel, ErrorKind};
 use lapin::{Confirmation, PublisherConfirm};
 use ruststream::{
     HeaderMap, Lend, OutgoingFor, OutgoingMessage, PublishMessageError, PublishOutcome, Publisher,
@@ -485,9 +489,15 @@ impl TransactionalPublisher for ConfirmsPublisher {
 ///
 /// Between [`begin_transaction`](TransactionalPublisher::begin_transaction) and
 /// [`commit`](TransactionalPublisher::commit) messages accumulate on the broker inside the
-/// channel transaction and become visible atomically at commit;
+/// channel transaction and are published at commit;
 /// [`abort`](TransactionalPublisher::abort) rolls them back server-side. Outside a transaction
 /// [`publish`](Publisher::publish) behaves like the fire-and-forget publisher.
+///
+/// `RabbitMQ` does not make a commit
+/// [atomic](https://www.rabbitmq.com/docs/semantics), not even for one queue: a commit that fails
+/// half way may have published a part of the transaction. `RabbitMQ` 4.3.9 and later also close
+/// the channel of a transaction that holds more than `channel_tx_message_max` (10000 by default)
+/// uncommitted publishes.
 ///
 /// Only the borrowed transaction kind ([`TransactionalPublisher`]) applies here, unlike
 /// [`ConfirmsPublisher`]: `tx.select` puts the channel itself into transactional mode, so the
@@ -528,23 +538,10 @@ impl ServerTxPublisher {
         }
     }
 
-    /// The transactional channel, opened on first use; see [`ConfirmsPublisher::channel`] for
-    /// why it is not opened at pairing time.
-    ///
-    /// A channel that died while a transaction was open is handed back as it is: the transaction
-    /// lives in the channel, so a fresh one would commit nothing and report success for the
-    /// publishes it never carried. Outside a transaction there is no such state, and a dead
-    /// channel is replaced like any other publisher's.
+    /// The channel the next transaction opens on, opened on first use and after a transaction
+    /// that did not end cleanly; see [`ConfirmsPublisher::channel`] for why it is not opened at
+    /// pairing time.
     async fn tx_channel(&self, conn: &AmqpConnection, target: &str) -> Result<Channel, AmqpError> {
-        if self.is_open() {
-            return self.channel.held().ok_or_else(|| {
-                AmqpError::Transaction(
-                    "the transactional channel is gone; the open transaction cannot be published \
-                     into or committed"
-                        .to_owned(),
-                )
-            });
-        }
         self.channel
             .get(async move || {
                 let channel = conn
@@ -558,13 +555,90 @@ impl ServerTxPublisher {
             .await
     }
 
+    /// Whether a transaction is open, locked: what reads or changes it together with the channel
+    /// or the staged messages holds the guard meanwhile.
+    fn state(&self) -> MutexGuard<'_, bool> {
+        self.open.lock().expect("transaction state mutex poisoned")
+    }
+
     fn is_open(&self) -> bool {
-        *self.open.lock().expect("transaction state mutex poisoned")
+        *self.state()
     }
 
     fn set_open(&self, open: bool) {
-        *self.open.lock().expect("transaction state mutex poisoned") = open;
+        *self.state() = open;
     }
+
+    /// The channel of the open transaction, or `None` when none is open.
+    ///
+    /// A publish never opens a channel for a transaction: one that died is handed back as it is,
+    /// and the flag and the channel are read under one lock, so a transaction that ends
+    /// meanwhile cannot leave a publish staging into a channel a later commit would use.
+    fn staging_channel(&self) -> Result<Option<Channel>, AmqpError> {
+        let open = self.state();
+        let held = open.then(|| self.channel.held());
+        drop(open);
+        held.map(|channel| channel.ok_or_else(channel_gone))
+            .transpose()
+    }
+
+    /// Ends the open transaction for every clone of the handle, whatever the call that ends it
+    /// comes to, and hands over what it staged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AmqpError::Transaction`] when none is open.
+    fn end_transaction<Staged>(
+        &self,
+        operation: &str,
+        hand_over: impl FnOnce() -> Staged,
+    ) -> Result<Staged, AmqpError> {
+        let mut open = self.state();
+        let staged = replace(&mut *open, false).then(hand_over);
+        drop(open);
+        staged.ok_or_else(|| {
+            AmqpError::Transaction(format!(
+                "{operation} with no open transaction on this server-transactional publisher"
+            ))
+        })
+    }
+}
+
+/// The channel of a transaction that is ending, out of the publisher until the server answers.
+///
+/// Dropped with the channel still in it (the call failed or was dropped half way), it closes the
+/// channel, so the server discards what is staged there even while a publish on another task still
+/// holds a clone.
+struct Unfinished(Option<Arc<Channel>>);
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if let Some(channel) = self.0.take() {
+            // One poll sends `channel.close`; a destructor cannot wait for the answer. A channel
+            // that is closed already refuses, which leaves nothing to do.
+            let _ = channel
+                .close(REPLY_SUCCESS, "transaction abandoned".into())
+                .now_or_never();
+        }
+    }
+}
+
+/// Whether a failed rollback left nothing to roll back: the server has closed the channel, and
+/// dropped what was staged on it, while the connection lives.
+fn discarded_by_server(error: &lapin::Error) -> bool {
+    match error.kind() {
+        ErrorKind::InvalidChannelState(..) => true,
+        ErrorKind::ProtocolError(reply) => matches!(reply.kind(), AMQPErrorKind::Soft(_)),
+        _ => false,
+    }
+}
+
+fn channel_gone() -> AmqpError {
+    AmqpError::Transaction(
+        "the transactional channel is gone; the open transaction cannot be published into or \
+         committed"
+            .to_owned(),
+    )
 }
 
 impl Publisher for ServerTxPublisher {
@@ -600,7 +674,11 @@ impl Publisher for ServerTxPublisher {
             #[cfg(feature = "testing")]
             Link::InProcess(bus) => {
                 let resolved = self.options.resolve(options);
-                if !self.is_open() {
+                // The state stays locked while the message is staged, so it cannot slip into a
+                // later transaction.
+                let open = self.state();
+                if !*open {
+                    drop(open);
                     return bus
                         .publish(
                             &self.options.exchange,
@@ -621,6 +699,7 @@ impl Publisher for ServerTxPublisher {
                     .lock()
                     .expect("staged transaction mutex poisoned")
                     .push(Buffered::lent(msg, options));
+                drop(open);
                 return Ok(());
             }
         };
@@ -642,11 +721,12 @@ impl ServerTxPublisher {
             convert::properties_for_publish(msg.headers(), &self.options.resolve(options))?;
         // The transaction is channel state, so an open one is published into the channel that
         // holds it; outside one the connection's shared channel carries the message.
-        let channel = if self.is_open() {
-            conn.ensure_live(msg.name())?;
-            self.tx_channel(conn, msg.name()).await?.clone()
-        } else {
-            conn.live_publish_channel(msg.name()).await?
+        let channel = match self.staging_channel()? {
+            Some(channel) => {
+                conn.ensure_live(msg.name())?;
+                channel
+            }
+            None => conn.live_publish_channel(msg.name()).await?,
         };
         let _confirm = do_publish(
             conn,
@@ -696,30 +776,38 @@ impl TransactionalPublisher for ServerTxPublisher {
 
     /// Commits the open server transaction.
     ///
+    /// The transaction is over for the publisher and its clones once this call has started,
+    /// whatever comes of it. After a failure the channel is closed, and the next
+    /// [`begin_transaction`](TransactionalPublisher::begin_transaction) opens a fresh one.
+    ///
     /// # Errors
     ///
-    /// Returns [`AmqpError::Transaction`] when no transaction is open, and
-    /// [`AmqpError::Publish`] when `tx.commit` fails; the transaction state on the broker is
-    /// then unknown (the channel may be closed) and the publisher should be discarded.
+    /// Returns [`AmqpError::Transaction`] when no transaction is open,
+    /// [`AmqpError::Closed`] once the broker has shut down, and [`AmqpError::Publish`] when the
+    /// commit fails. A commit that could not be sent published nothing. Once it was sent, a
+    /// failure leaves the outcome unknown, and the error says so: all, a part or none of the
+    /// messages may have been published. The service then has the input redelivered and expects
+    /// duplicates.
+    ///
+    /// # Cancel safety
+    ///
+    /// Not cancel safe: a dropped call ends the transaction and closes the channel, and the
+    /// outcome is unknown in the same way.
     async fn commit(&self) -> Result<(), Self::Error> {
         check_server_tx(self.auto_recover)?;
-        if !self.is_open() {
-            return Err(AmqpError::Transaction(
-                "commit with no open transaction on this server-transactional publisher".to_owned(),
-            ));
-        }
         let conn = match &self.link {
             Link::Amqp(conn) => conn,
             #[cfg(feature = "testing")]
             Link::InProcess(bus) => {
+                let staged = self.end_transaction("commit", || {
+                    take(
+                        &mut *self
+                            .staged
+                            .lock()
+                            .expect("staged transaction mutex poisoned"),
+                    )
+                })?;
                 bus.ensure_live(TX_TARGET)?;
-                let staged = take(
-                    &mut *self
-                        .staged
-                        .lock()
-                        .expect("staged transaction mutex poisoned"),
-                );
-                self.set_open(false);
                 // The server takes an oversized body into the transaction and refuses the commit,
                 // which then publishes none of it.
                 for entry in &staged {
@@ -729,52 +817,96 @@ impl TransactionalPublisher for ServerTxPublisher {
                 return self.options.flush_in_process(bus, &staged);
             }
         };
+        let mut ending = Unfinished(self.end_transaction("commit", || self.channel.take())?);
+        let channel = ending.0.as_deref().ok_or_else(channel_gone)?;
         conn.ensure_live(TX_TARGET)?;
-        let channel = self.tx_channel(conn, TX_TARGET).await?;
-        channel.tx_commit().await.map_err(AmqpError::publish)?;
-        self.set_open(false);
+        channel.tx_commit().await.map_err(AmqpError::commit)?;
+        if let Some(channel) = ending.0.take() {
+            self.channel.restore(channel);
+        }
         Ok(())
     }
 
     /// Rolls back the open server transaction.
     ///
+    /// The transaction is over for the publisher and its clones once this call has started,
+    /// whatever comes of it. A channel the server has closed took the staged messages with it, so
+    /// the call succeeds. After a failure the channel is closed, and the next
+    /// [`begin_transaction`](TransactionalPublisher::begin_transaction) opens a fresh one.
+    ///
     /// # Errors
     ///
-    /// Returns [`AmqpError::Transaction`] when no transaction is open, and
-    /// [`AmqpError::Publish`] when `tx.rollback` fails.
+    /// Returns [`AmqpError::Transaction`] when no transaction is open,
+    /// [`AmqpError::Closed`] once the broker has shut down or the connection is lost, and
+    /// [`AmqpError::Publish`] when `tx.rollback` fails on a live connection.
+    ///
+    /// # Cancel safety
+    ///
+    /// Not cancel safe: a dropped call ends the transaction and closes the channel, so nothing
+    /// staged is published.
     async fn abort(&self) -> Result<(), Self::Error> {
         check_server_tx(self.auto_recover)?;
-        if !self.is_open() {
-            return Err(AmqpError::Transaction(
-                "abort with no open transaction on this server-transactional publisher".to_owned(),
-            ));
-        }
         let conn = match &self.link {
             Link::Amqp(conn) => conn,
             #[cfg(feature = "testing")]
             Link::InProcess(bus) => {
-                bus.ensure_live(TX_TARGET)?;
-                self.staged
-                    .lock()
-                    .expect("staged transaction mutex poisoned")
-                    .clear();
-                self.set_open(false);
-                return Ok(());
+                self.end_transaction("abort", || {
+                    self.staged
+                        .lock()
+                        .expect("staged transaction mutex poisoned")
+                        .clear();
+                })?;
+                return bus.ensure_live(TX_TARGET);
             }
         };
-        conn.ensure_live(TX_TARGET)?;
-        let channel = self.tx_channel(conn, TX_TARGET).await?;
-        channel.tx_rollback().await.map_err(AmqpError::publish)?;
-        self.set_open(false);
-        Ok(())
+        let mut ending = Unfinished(self.end_transaction("abort", || self.channel.take())?);
+        let channel = ending.0.as_deref().ok_or_else(channel_gone)?;
+        let connection = conn.live_connection(TX_TARGET)?;
+        match channel.tx_rollback().await {
+            Ok(()) => {
+                if let Some(channel) = ending.0.take() {
+                    self.channel.restore(channel);
+                }
+                Ok(())
+            }
+            Err(_) if !connection.status().connected() => Err(AmqpError::closed(TX_TARGET)),
+            Err(error) if discarded_by_server(&error) => Ok(()),
+            Err(error) => Err(AmqpError::publish(error)),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use ruststream::{BytesMut, OutgoingFor, OutgoingMessage, Take};
+    use std::env;
 
-    use super::Buffered;
+    use ruststream::{
+        Broker, BytesMut, OutgoingFor, OutgoingMessage, Take, TransactionalPublisher,
+    };
+
+    use super::{Buffered, Unfinished};
+    use crate::{LapinBroker, LapinPublish};
+
+    /// A publish on another task holds a clone of the channel, so dropping the publisher's handle
+    /// alone would leave it open with its staged messages.
+    #[tokio::test]
+    async fn an_abandoned_transaction_channel_closes_while_a_clone_holds_it() {
+        let Ok(url) = env::var("AMQP_TEST_URL") else {
+            assert!(
+                env::var_os("RUSTSTREAM_REQUIRE_LIVE").is_none(),
+                "AMQP_TEST_URL is unset"
+            );
+            return;
+        };
+        let broker = LapinBroker::new(url).connect().await.expect("connect");
+        let publisher = broker.publisher(LapinPublish::default().server_tx());
+        publisher.begin_transaction().await.expect("begin");
+        let held = publisher.channel.held().expect("the transaction's channel");
+
+        drop(Unfinished(publisher.channel.take()));
+
+        assert!(!held.status().connected(), "{:?}", held.status());
+    }
 
     /// Content equality cannot tell a hand-over from a copy, so the buffer the framework wrote is
     /// identified by its address.

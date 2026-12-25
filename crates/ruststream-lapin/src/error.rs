@@ -3,6 +3,7 @@
 use std::error::Error as StdError;
 use std::time::Duration;
 
+use lapin::ErrorKind;
 use thiserror::Error;
 
 /// Errors returned by [`LapinBroker`](crate::LapinBroker) and the types it hands out.
@@ -68,7 +69,25 @@ pub enum AmqpError {
     InvalidOptions(String),
 }
 
+/// A `tx.commit` that was sent and not confirmed: the source of the [`AmqpError::Publish`] it
+/// ends in.
+#[derive(Debug, Error)]
+#[error(
+    "the outcome of tx.commit is unknown: all, a part or none of the transaction's messages may \
+     have been published"
+)]
+struct UnknownCommit(#[source] lapin::Error);
+
 impl AmqpError {
+    /// What a failed `tx.commit` means for the transaction's messages.
+    pub(crate) fn commit(err: lapin::Error) -> Self {
+        // Lapin's own check before it sends: the frame never left, so nothing was published.
+        if matches!(err.kind(), ErrorKind::InvalidChannelState(_, "tx.commit")) {
+            return Self::publish(err);
+        }
+        Self::Publish(Box::new(UnknownCommit(err)))
+    }
+
     pub(crate) fn connect(err: lapin::Error) -> Self {
         Self::Connect(Box::new(err))
     }
