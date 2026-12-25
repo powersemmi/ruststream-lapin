@@ -27,6 +27,7 @@ use ruststream::{
     HeaderMap, Lend, OutgoingFor, OutgoingMessage, PublishMessageError, PublishOutcome, Publisher,
     Take, TransactionalPublisher,
 };
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::broker::{AmqpConnection, ConnectedLapinBroker, Link, check_server_tx};
 use crate::channel::ChannelCell;
@@ -518,6 +519,9 @@ pub struct ServerTxPublisher {
     options: PublishOptions,
     channel: Arc<ChannelCell<Channel>>,
     open: Arc<Mutex<bool>>,
+    /// Held by a begin until its transaction is open, so no other begin replaces the channel of a
+    /// transaction that opened while it waited for the server.
+    beginning: Arc<AsyncMutex<()>>,
     auto_recover: bool,
     /// The in-process stand for the messages a server stages inside the channel transaction.
     #[cfg(feature = "testing")]
@@ -531,6 +535,7 @@ impl ServerTxPublisher {
             options,
             channel: Arc::new(ChannelCell::new()),
             open: Arc::new(Mutex::new(false)),
+            beginning: Arc::new(AsyncMutex::new(())),
             auto_recover: connected.auto_recover(),
             #[cfg(feature = "testing")]
             staged: Arc::new(Mutex::new(Vec::new())),
@@ -562,18 +567,6 @@ impl ServerTxPublisher {
 
     fn is_open(&self) -> bool {
         *self.state()
-    }
-
-    /// Opens the transaction for every clone of the handle.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AmqpError::Transaction`] when another call has opened one, which stays as it is.
-    fn open_transaction(&self) -> Result<(), AmqpError> {
-        if replace(&mut *self.state(), true) {
-            return Err(already_open());
-        }
-        Ok(())
     }
 
     /// The channel of the open transaction, or `None` when none is open.
@@ -638,14 +631,6 @@ fn discarded_by_server(error: &lapin::Error) -> bool {
         ErrorKind::ProtocolError(reply) => matches!(reply.kind(), AMQPErrorKind::Soft(_)),
         _ => false,
     }
-}
-
-fn already_open() -> AmqpError {
-    AmqpError::Transaction(
-        "a transaction is already open on this server-transactional publisher; commit or abort it \
-         before beginning another"
-            .to_owned(),
-    )
 }
 
 fn channel_gone() -> AmqpError {
@@ -770,8 +755,13 @@ impl TransactionalPublisher for ServerTxPublisher {
     /// down, and [`AmqpError::Publish`] when the transactional channel cannot be set up.
     async fn begin_transaction(&self) -> Result<(), Self::Error> {
         check_server_tx(self.auto_recover)?;
+        let _beginning = self.beginning.lock().await;
         if self.is_open() {
-            return Err(already_open());
+            return Err(AmqpError::Transaction(
+                "a transaction is already open on this server-transactional publisher; commit or \
+                 abort it before beginning another"
+                    .to_owned(),
+            ));
         }
         match &self.link {
             Link::Amqp(conn) => {
@@ -781,8 +771,8 @@ impl TransactionalPublisher for ServerTxPublisher {
             #[cfg(feature = "testing")]
             Link::InProcess(bus) => bus.ensure_live(TX_TARGET)?,
         }
-        // Another begin may have won while this one waited for the channel.
-        self.open_transaction()
+        *self.state() = true;
+        Ok(())
     }
 
     /// Commits the open server transaction.

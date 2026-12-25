@@ -1,5 +1,5 @@
-//! A handler that publishes all-or-nothing: it opens a transaction scope on its slot, publishes
-//! one shipment per item and commits, or aborts and publishes none.
+//! A handler that publishes in a transaction: it opens a scope on its slot, publishes one shipment
+//! per item and commits, or aborts and publishes none.
 //!
 //! ```text
 //! cargo test --example lapin_transactions_scope --features testing
