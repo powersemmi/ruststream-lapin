@@ -1,7 +1,7 @@
 ---
 sidebar_position: 2
 title: ServerTxPublish
-description: "ServerTxPublish uses AMQP channel transactions: publishes become visible together at commit, paid for with a synchronous round trip."
+description: "ServerTxPublish uses AMQP channel transactions: the server holds the publishes until the commit, paid for with a synchronous round trip."
 ---
 
 import Tabs from '@theme/Tabs';
@@ -13,10 +13,17 @@ import TabItem from '@theme/TabItem';
 
 [`LapinPublish::server_tx`](api:ruststream_lapin::LapinPublish::server_tx) reaches it with the same settings.
 It pairs into a [`ServerTxPublisher`](api:ruststream_lapin::ServerTxPublisher) on a channel of its own.
-Between `begin` and `commit` the messages wait on the broker inside the channel transaction, and they become visible together at commit.
+Between `begin` and `commit` the messages wait on the broker inside the channel transaction, and the commit publishes them.
 `abort` rolls them back on the server.
+RabbitMQ does not make a commit [atomic](https://www.rabbitmq.com/docs/semantics): one that fails half way may have published a part of the messages.
 Each commit is a synchronous round trip, which makes the policy slower than [`ConfirmsPublish`](./confirms-publish.md).
 Outside a transaction a publish behaves like a [fire-and-forget](../publishing/index.md) one.
+
+A commit or an abort ends the transaction whether it succeeds or fails, and the next `begin` works again.
+When the reply to a commit is lost, the error says that the outcome is unknown: all, a part or none of the messages may have been published.
+Have the input redelivered then, and expect duplicates.
+A failed publish leaves the transaction open, so abort it before the handler returns.
+
 The transaction is the channel's state, so the policy offers only the borrowed kind of the [transaction scope](./index.md).
 
 Server transactions require `auto_recover(false)`, which is the default.

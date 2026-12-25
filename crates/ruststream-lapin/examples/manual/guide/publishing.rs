@@ -34,27 +34,32 @@ struct Shipment {
     expedited: bool,
 }
 
-/// Publishes one shipment per parcel: every one of them, or none.
+/// Publishes one shipment per parcel in one transaction, or `false` and none of them when a parcel
+/// has no description.
 async fn ship_all(
     shipments: &impl TransactionalPublisher,
     order: &Order,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
+) -> Result<bool, Box<dyn Error + Send + Sync>> {
     let scope = shipments.begin().await?;
     for parcel in &order.parcels {
         if parcel.is_empty() {
             scope.abort().await?;
-            return Err("a parcel without a description".into());
+            return Ok(false);
         }
         let shipment = Shipment {
             order_id: order.id,
             parcel: parcel.clone(),
             expedited: order.expedited,
         };
-        scope.message(&shipment).publish().await?;
+        if let Err(err) = scope.message(&shipment).publish().await {
+            // The transaction stays open on the publisher until it is settled.
+            let _ = scope.abort().await;
+            return Err(err.into());
+        }
     }
     // Resolves once RabbitMQ confirmed every shipment of the order.
     scope.commit().await?;
-    Ok(())
+    Ok(true)
 }
 
 struct PackOrder;
@@ -69,10 +74,17 @@ where
         outs: &Outs<(Shipments,)>,
         _ctx: &mut Context<'_>,
     ) -> Result<(), HandlerOutcome> {
-        ship_all(outs.get(DefaultSlot), order).await.map_err(|err| {
-            tracing::warn!(order.id, %err, "order not shipped");
-            HandlerOutcome::drop()
-        })
+        match ship_all(outs.get(DefaultSlot), order).await {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                tracing::warn!(order.id, "a parcel without a description, nothing shipped");
+                Err(HandlerOutcome::drop())
+            }
+            Err(err) => {
+                tracing::warn!(order.id, %err, "order not shipped");
+                Err(HandlerOutcome::retry())
+            }
+        }
     }
 }
 // --8<-- [end:confirms]

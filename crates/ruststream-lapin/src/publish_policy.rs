@@ -258,8 +258,9 @@ impl LapinPublish {
 
     /// Moves to the policy backed by AMQP server transactions (`tx.select`).
     ///
-    /// Server-side atomicity, at the cost of a synchronous commit round trip that is
-    /// significantly slower than [`confirms`](Self::confirms).
+    /// The messages wait on the server until the commit, a synchronous round trip that is
+    /// significantly slower than [`confirms`](Self::confirms). `RabbitMQ` does not make the commit
+    /// atomic; see [`ServerTxPublisher`].
     pub fn server_tx(self) -> ServerTxPublish {
         ServerTxPublish(self.0)
     }
@@ -382,7 +383,7 @@ impl LapinPublishPolicy for ConfirmsPublish {
 ///     cents: i64,
 /// }
 ///
-/// // Both legs of a transfer become visible together, or neither does.
+/// // Both legs of a transfer wait on the server until the commit.
 /// async fn post(
 ///     ledger: &impl TransactionalPublisher,
 ///     transfer: &Transfer,

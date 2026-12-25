@@ -82,7 +82,7 @@ pub use crate::{
 /// for.
 ///
 /// [`ServerTxPublish`] keeps its own name: AMQP server transactions are a different guarantee
-/// (atomic visibility at commit, a synchronous round trip to pay for it), not a second spelling
+/// (the server holds the messages until the commit, a synchronous round trip), not a second spelling
 /// of this one.
 pub use crate::{
     ConfirmsPublish as TransactionalPublish, LapinPublish as Publish, LapinRequest as Request,

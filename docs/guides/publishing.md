@@ -54,9 +54,10 @@ So a confirmed publish goes to an exchange whose bindings exist, or to a queue t
 ## Channel transactions
 
 [`ServerTxPublish`](../components/transactions/server-tx-publish.md), reached with `Publish::default().server_tx()`, uses AMQP channel transactions instead.
-The messages of a transaction become visible together at `commit`, which is a synchronous round trip to the server.
+The messages of a transaction wait on the server until `commit`, which is a synchronous round trip.
 Confirms are faster and cover most cases.
-Take a channel transaction when the consumers must never see half of a group, for example both legs of a transfer.
+Take a channel transaction when the server should hold a group until the commit, for example both legs of a transfer.
+RabbitMQ does not make the commit atomic: one that fails half way may have published a part of the group.
 
 A handler bounded `Out<impl TransactionalPublisher>` mounts on either policy unchanged.
 A [`ConfirmsTransaction`](../components/transactions/confirms-transaction.md), opened with `owned_transaction`, owns its buffer instead of borrowing the publisher: several can be open at once, and each commits on its own.

@@ -144,8 +144,7 @@ impl Transaction for ConfirmsTransaction {
     /// when a message fails to publish or the broker returns a negative confirm. A failed commit
     /// has still consumed the transaction and its buffer is lost: redelivery of the inputs, not
     /// resubmission of the buffer, is the recovery path. Messages already flushed stay
-    /// published - publisher confirms give durability per message, not atomicity across them
-    /// (use [`ServerTxPublish`](crate::ServerTxPublish) for that).
+    /// published - publisher confirms give durability per message, not atomicity across them.
     ///
     /// # Cancel safety
     ///

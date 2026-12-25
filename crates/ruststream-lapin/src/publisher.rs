@@ -416,8 +416,7 @@ impl TransactionalPublisher for ConfirmsPublisher {
     /// Returns [`AmqpError::Transaction`] when no transaction is open, and
     /// [`AmqpError::Publish`] when any message fails to publish or the broker returns a negative
     /// confirm. Messages already flushed stay published: publisher confirms give durability per
-    /// message, not atomicity across them (use [`ServerTxPublish`](crate::ServerTxPublish) for
-    /// that).
+    /// message, not atomicity across them.
     async fn commit(&self) -> Result<(), Self::Error> {
         let buffered = {
             let mut txn = self.txn.lock().expect("transaction buffer mutex poisoned");
@@ -565,8 +564,16 @@ impl ServerTxPublisher {
         *self.state()
     }
 
-    fn set_open(&self, open: bool) {
-        *self.state() = open;
+    /// Opens the transaction for every clone of the handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AmqpError::Transaction`] when another call has opened one, which stays as it is.
+    fn open_transaction(&self) -> Result<(), AmqpError> {
+        if replace(&mut *self.state(), true) {
+            return Err(already_open());
+        }
+        Ok(())
     }
 
     /// The channel of the open transaction, or `None` when none is open.
@@ -631,6 +638,14 @@ fn discarded_by_server(error: &lapin::Error) -> bool {
         ErrorKind::ProtocolError(reply) => matches!(reply.kind(), AMQPErrorKind::Soft(_)),
         _ => false,
     }
+}
+
+fn already_open() -> AmqpError {
+    AmqpError::Transaction(
+        "a transaction is already open on this server-transactional publisher; commit or abort it \
+         before beginning another"
+            .to_owned(),
+    )
 }
 
 fn channel_gone() -> AmqpError {
@@ -756,11 +771,7 @@ impl TransactionalPublisher for ServerTxPublisher {
     async fn begin_transaction(&self) -> Result<(), Self::Error> {
         check_server_tx(self.auto_recover)?;
         if self.is_open() {
-            return Err(AmqpError::Transaction(
-                "a transaction is already open on this server-transactional publisher; commit or \
-                 abort it before beginning another"
-                    .to_owned(),
-            ));
+            return Err(already_open());
         }
         match &self.link {
             Link::Amqp(conn) => {
@@ -770,8 +781,8 @@ impl TransactionalPublisher for ServerTxPublisher {
             #[cfg(feature = "testing")]
             Link::InProcess(bus) => bus.ensure_live(TX_TARGET)?,
         }
-        self.set_open(true);
-        Ok(())
+        // Another begin may have won while this one waited for the channel.
+        self.open_transaction()
     }
 
     /// Commits the open server transaction.
