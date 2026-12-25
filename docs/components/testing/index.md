@@ -32,7 +32,7 @@ A delivery settled after its connection closed reports the closed channel.
 
 A publish through the harness returns once every handler it woke has settled, a reply or a slot publish included.
 The assertions that follow read finished state.
-What only a server has is for a [live test](./live.md): the prefetch window, publisher confirms, the atomicity of a server transaction, a plugin exchange's routing, a queue two connections share, and a topology the service finds without declaring it.
+What only a server has is for a [live test](./live.md): the prefetch window, publisher confirms, what a failed server transaction leaves published, a plugin exchange's routing, a queue two connections share, and a topology the service finds without declaring it.
 
 ## Example
 

@@ -48,7 +48,8 @@ pub enum AmqpError {
     /// The ladder makes misuse through the owner of the connected broker a compile error, so
     /// this reports the case it cannot cover: a handle aliasing the connection (a publisher
     /// paired before the shutdown, a requester clone) used afterwards, which must fail rather
-    /// than silently succeed against a dead connection.
+    /// than silently succeed against a dead connection. The abort of a server transaction reports
+    /// it for a lost connection too.
     #[error("amqp connection is closed; the operation targeting {target:?} cannot proceed")]
     Closed {
         /// The routing key, queue, or exchange the operation targeted.
