@@ -419,6 +419,51 @@ async fn of_two_concurrent_begins_one_is_refused() {
     broker.shutdown().await.expect("shutdown");
 }
 
+/// A begin that waits for a fresh channel while a commit puts the old one back must not take the
+/// place of the channel another begin has meanwhile staged on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_begin_that_waits_for_a_channel_keeps_the_messages_of_another() {
+    let Some(url) = amqp_url() else { return };
+    let proxy = proxy::Proxy::new(&url).await;
+    let broker = connect(&proxy.url).await;
+    let queue = unique("tx.waiting-begin");
+    drop(
+        broker
+            .subscribe(transient_queue(&queue))
+            .await
+            .expect("declare"),
+    );
+    let publisher = broker.publisher(LapinPublish::default().server_tx());
+    let clone = publisher.clone();
+
+    publisher.begin_transaction().await.expect("begin");
+    proxy.hold_replies();
+    let mut commit = Box::pin(publisher.commit());
+    assert!((&mut commit).now_or_never().is_none(), "the reply is held");
+    let mut waiting = Box::pin(clone.begin_transaction());
+    assert!((&mut waiting).now_or_never().is_none(), "the reply is held");
+    proxy.release_replies();
+    commit.await.expect("commit");
+
+    let (first, second) = tokio::join!(
+        async {
+            publisher.begin_transaction().await?;
+            publish(&publisher, &queue, b"one").await;
+            Ok::<_, AmqpError>(())
+        },
+        waiting
+    );
+    assert!(first.is_ok() != second.is_ok(), "{first:?}, {second:?}");
+    if first.is_err() {
+        publish(&publisher, &queue, b"one").await;
+    }
+    publish(&publisher, &queue, b"two").await;
+    publisher.commit().await.expect("the one transaction");
+
+    expect_queue(&broker, transient_queue(&queue), &[b"one", b"two"]).await;
+    broker.shutdown().await.expect("shutdown");
+}
+
 /// A closed channel's number is free once the close handshake is over.
 async fn begin_once_a_channel_is_free(publisher: &ServerTxPublisher) {
     timeout(WAIT, async {

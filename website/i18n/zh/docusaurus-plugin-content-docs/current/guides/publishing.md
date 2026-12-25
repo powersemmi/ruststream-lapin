@@ -20,7 +20,7 @@ import TabItem from '@theme/TabItem';
 | [`ServerTxPublish`](../components/transactions/server-tx-publish.md) | `ServerTxPublish` | 信道事务提交时 |
 
 示例是一个订单服务。
-它把一个订单拆成每个包裹一次发货，要么全部发出，要么一个也不发，并为每次发货预约快递员，加急的排在其他发货前面。
+它把一个订单拆成每个包裹一次发货，在一个事务中发布，并为每次发货预约快递员，加急的排在其他发货前面。
 
 ## 带确认的事务 {/* #confirmed-transactions */}
 
@@ -44,6 +44,7 @@ import TabItem from '@theme/TabItem';
 `commit` 发布它们，并在 RabbitMQ 确认了每一条之后完成。
 没有描述的包裹会中止这个作用域，该订单的任何发货都不会发出。
 提交失败时返回错误，订单可以再次投递、再次打包。
+失败之前已发出的发货仍然是已发布的，所以它们的消费者要能处理重复消息。
 
 RabbitMQ 在承担起一条消息的责任时确认它：对持久队列上的持久化消息，是写入磁盘之后；对仲裁队列，是多数副本接受之后。
 RabbitMQ 的[确认指南](https://www.rabbitmq.com/docs/confirms)说明了每条消息在什么时候被确认。
