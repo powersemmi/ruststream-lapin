@@ -67,7 +67,8 @@ Messages are persistent unless the policy says otherwise.
 A channel error closes the channel and leaves the connection up. A fire-and-forget publish to an
 exchange that does not exist is enough, and the publisher does not see the server's answer. The
 next publish opens a new channel. A transaction channel that dies with a transaction open is the
-exception: the transaction lived on it, so the commit fails instead of reporting success.
+exception: the transaction lived on it, so the commit fails instead of reporting success, and the
+next begin opens a new channel.
 
 The transaction of [`ConfirmsPublish`](api:ruststream_lapin::ConfirmsPublish) is a buffer in the
 service. The commit publishes the buffered messages in order and waits for every confirm. It is

@@ -44,6 +44,8 @@ async fn ship(order: &Order, Out(shipments): Out<impl TransactionalPublisher>) -
             item: item.clone(),
         };
         if scope.message(&shipment).publish().await.is_err() {
+            // The transaction stays open on the publisher until it is settled.
+            let _ = scope.abort().await;
             return HandlerOutcome::retry();
         }
     }

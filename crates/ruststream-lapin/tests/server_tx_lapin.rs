@@ -399,6 +399,26 @@ async fn a_begin_that_cannot_open_a_channel_leaves_the_publisher_usable() {
     broker.shutdown().await.expect("shutdown");
 }
 
+/// Both calls find no transaction and wait for the channel, and only one of them may open it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn of_two_concurrent_begins_one_is_refused() {
+    let Some(url) = amqp_url() else { return };
+    let broker = connect(&url).await;
+    let publisher = broker.publisher(LapinPublish::default().server_tx());
+    let clone = publisher.clone();
+
+    let (first, second) = tokio::join!(publisher.begin_transaction(), clone.begin_transaction());
+
+    assert!(first.is_ok() != second.is_ok(), "{first:?}, {second:?}");
+    let refused = first.and(second);
+    assert!(
+        matches!(refused, Err(AmqpError::Transaction(_))),
+        "{refused:?}"
+    );
+    publisher.commit().await.expect("the one transaction");
+    broker.shutdown().await.expect("shutdown");
+}
+
 /// A closed channel's number is free once the close handshake is over.
 async fn begin_once_a_channel_is_free(publisher: &ServerTxPublisher) {
     timeout(WAIT, async {
