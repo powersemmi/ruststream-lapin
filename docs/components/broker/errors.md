@@ -23,7 +23,7 @@ The `lapin` error behind it is its `source`, so the client library's types stay 
 | `Declare` | the server refused an exchange, a queue or a binding the service declares |
 | `Request` | a request could not be sent, or its reply could not be received |
 | `RequestTimeout` | no reply arrived within the requester's deadline |
-| `Closed` | a publisher or a requester was used after the [shutdown](./shutdown.md); it names the target |
+| `Closed` | a publisher or a requester was used after the [shutdown](./shutdown.md), or a server transaction was aborted on a lost connection; it names the target |
 | `Transaction` | a transaction call came out of order: a commit with none open, or a second begin |
 | `InvalidOptions` | the settings cannot work together, such as half of a quorum queue's retry declaration |
 

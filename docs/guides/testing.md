@@ -102,7 +102,7 @@ It models RabbitMQ rather than a generic queue:
 It refuses what the server refuses: a name or a header the protocol cannot carry, a body over 16 MiB, a transient queue that is not exclusive, a binding on the default exchange, a queue declared again with other settings, a quorum queue with a priority.
 A delivery settled after its connection closed reports the closed channel.
 
-What only a server has needs one: the prefetch window, publisher confirms, the atomicity of a channel transaction, plugin exchanges, a queue two connections share, and a queue the service expects to find without declaring it.
+What only a server has needs one: the prefetch window, publisher confirms, what a failed channel transaction leaves published, plugin exchanges, a queue two connections share, and a queue the service expects to find without declaring it.
 
 ## The same test on a server
 

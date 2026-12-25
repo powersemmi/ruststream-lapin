@@ -495,7 +495,7 @@ impl TransactionalPublisher for ConfirmsPublisher {
 ///
 /// `RabbitMQ` does not make a commit
 /// [atomic](https://www.rabbitmq.com/docs/semantics), not even for one queue: a commit that fails
-/// half way may have published a part of the transaction. `RabbitMQ` 4.3.9 and later also close
+/// half way may have published a part of the transaction. `RabbitMQ` 4.3.6 and later also close
 /// the channel of a transaction that holds more than `channel_tx_message_max` (10000 by default)
 /// uncommitted publishes.
 ///
@@ -814,7 +814,7 @@ impl TransactionalPublisher for ServerTxPublisher {
                 for entry in &staged {
                     Bus::check_size(&entry.routing_key, entry.payload.len())?;
                 }
-                // The commit makes the whole transaction visible at once, as `tx.commit` does.
+                // Nothing staged is visible before this; the publishes go out in order.
                 return self.options.flush_in_process(bus, &staged);
             }
         };
