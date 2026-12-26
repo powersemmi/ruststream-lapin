@@ -46,8 +46,8 @@ message to the publisher.
 
 A channel transaction stages publishes on the server. After `tx.select`, publishes wait until
 `tx.commit`; `commit-ok` says every one of them is visible, and `tx.rollback` discards them. Each
-commit is a round trip that waits for the server. RabbitMQ does not promise atomicity when a node
-fails during the commit.
+commit is a round trip that waits for the server. RabbitMQ does [not promise atomicity](https://www.rabbitmq.com/docs/semantics),
+not even within one queue: a node failing during the commit, for example, can leave a part visible.
 
 ## In this crate
 

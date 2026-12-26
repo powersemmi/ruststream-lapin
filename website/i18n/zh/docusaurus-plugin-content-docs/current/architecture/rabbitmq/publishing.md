@@ -36,7 +36,7 @@ export const words = {
 
 不匹配任何绑定的消息也会被确认。交换机找不到队列，服务器确认这条消息，然后丢弃它。只有 `mandatory` 标志才会让服务器把这样的消息退回给发布者。
 
-信道事务在服务器上暂存发布。`tx.select` 之后，发布一直等到 `tx.commit`；`commit-ok` 表示其中每一次发布都已可见，`tx.rollback` 则丢弃它们。每次提交都是一次等待服务器的往返。节点在提交过程中故障时，RabbitMQ 不保证原子性。
+信道事务在服务器上暂存发布。`tx.select` 之后，发布一直等到 `tx.commit`；`commit-ok` 表示其中每一次发布都已可见，`tx.rollback` 则丢弃它们。每次提交都是一次等待服务器的往返。RabbitMQ [不保证原子性](https://www.rabbitmq.com/docs/semantics)，即使只涉及一个队列也是如此：例如，节点在提交过程中故障时，可能只有一部分发布可见。
 
 ## 在本 crate 中 {/* #in-this-crate */}
 
