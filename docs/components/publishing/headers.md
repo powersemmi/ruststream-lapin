@@ -20,7 +20,9 @@ So the server's `x-death` record reads as `[{"count":1,"exchange":"","queue":"or
 The text keeps the value and not its AMQP type, so a header this service publishes again travels as a string.
 A delivery also reports two properties under headers of their own: the priority under [`PRIORITY_HEADER`](api:ruststream_lapin::PRIORITY_HEADER) (`amqp-priority`) and the TTL under [`EXPIRATION_HEADER`](api:ruststream_lapin::EXPIRATION_HEADER) (`amqp-expiration`).
 A header never sets a delivery property: priority, expiration and delivery mode are [properties](./properties/index.md) of the policy and the publish builder.
-An AMQP property is a short string of at most 255 bytes, and a longer identity header fails the publish with [`AmqpError::InvalidOptions`](api:ruststream_lapin::AmqpError::InvalidOptions) before anything is routed.
+An AMQP property is a short string: text of at most 255 bytes with no NUL byte.
+An identity header that does not fit one, a binary value included, fails the publish with [`AmqpError::InvalidOptions`](api:ruststream_lapin::AmqpError::InvalidOptions), which names the header.
+Another client can put a binary value into the header table under one of the four names; a delayed retry of that delivery keeps it in the table, byte for byte.
 
 ## Example
 

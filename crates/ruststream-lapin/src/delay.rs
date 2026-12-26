@@ -290,7 +290,7 @@ impl DelayContext {
             DelayTarget::WaitingQueue { waiting_queue } => {
                 // The waiting queue's own TTL replaces whatever expiration the delivery carried:
                 // the delay is what the copy waits for there.
-                let properties = convert::properties_for_publish(headers, &options)?
+                let properties = convert::properties_for_copy(headers, &options)?
                     .with_expiration(convert::expiration_millis(delay));
                 self.channel
                     .basic_publish(
@@ -310,7 +310,7 @@ impl DelayContext {
             } => {
                 use lapin::types::AMQPValue;
 
-                let mut properties = convert::properties_for_publish(headers, &options)?;
+                let mut properties = convert::properties_for_copy(headers, &options)?;
                 let mut table = properties
                     .headers()
                     .clone()
