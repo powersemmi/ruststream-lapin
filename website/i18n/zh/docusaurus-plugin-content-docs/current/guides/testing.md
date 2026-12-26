@@ -86,6 +86,7 @@ URI 会像建立连接时那样被解析，但从不拨号。
 队列设置了 [`delay`](../components/settlement/delay.md)，所以进程内 RabbitMQ 把副本留在等待队列中，延迟结束时把它释放到 `card-payments`。
 副本属于 Broker，所以 `published` 只显示测试自己发布的消息。
 每次被暂缓的投递都记录为 `Outcome::Nack`。
+暂缓三次之后，处理器用 `drop()` 放弃，记录为 `Outcome::Drop`，队列把付款移到 `card-payments.review`。
 
 ## 进程内 RabbitMQ 模拟了什么 {/* #what-the-in-process-rabbitmq-models */}
 

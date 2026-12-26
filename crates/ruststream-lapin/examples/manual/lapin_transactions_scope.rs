@@ -88,13 +88,18 @@ fn main() -> ExitCode {
 }
 
 #[cfg(test)]
+#[path = "../../tests/refuse/mod.rs"]
+mod refuse;
+
+#[cfg(test)]
 mod tests {
     use std::error::Error;
 
     use ruststream::testing::TestApp;
     use ruststream_lapin::prelude::*;
 
-    use super::{Order, Shipment, app};
+    use super::refuse::Refuse;
+    use super::{Order, Ship, Shipment, app};
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_committed_order_ships_every_item() -> Result<(), Box<dyn Error>> {
@@ -132,6 +137,35 @@ mod tests {
         tb.broker::<LapinBroker>()
             .published::<Shipment>("shipments")
             .assert_not_called();
+        tb.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_shipment_aborts_and_the_redelivery_ships() -> Result<(), Box<dyn Error>> {
+        let app = RustStream::new(AppInfo::new("orders", "0.1.0")).with_broker(
+            LapinBroker::new("amqp://localhost:5672"),
+            |b| {
+                b.include(subscriber(RabbitQueue::new("orders"), Ship).build())
+                    .out(DefaultSlot, TransactionalPublish::default())
+                    .codec(Refuse::publish_number(2))
+            },
+        );
+        let tb = TestApp::start(app).await?;
+        let order = Order {
+            id: 9,
+            items: vec!["tea".into(), "cups".into()],
+        };
+        tb.broker::<LapinBroker>().message(&order).publish().await?;
+        tb.settle().await?;
+
+        tb.broker::<LapinBroker>()
+            .subscriber("orders")
+            .assert_called(2)
+            .settled(HandlerOutcome::ack());
+        tb.broker::<LapinBroker>()
+            .published::<Shipment>("shipments")
+            .assert_called(2);
         tb.shutdown().await?;
         Ok(())
     }

@@ -748,6 +748,11 @@ const TX_TARGET: &str = "the transactional channel";
 impl TransactionalPublisher for ServerTxPublisher {
     /// Opens a server transaction (`tx.select` on first use).
     ///
+    /// A transaction scope dropped without `commit` or `abort` leaves the transaction open: its
+    /// messages stay staged and invisible, and the next begin is refused.
+    /// [`abort`](TransactionalPublisher::abort) on the publisher, however late, rolls them back
+    /// and frees it.
+    ///
     /// # Errors
     ///
     /// Returns [`AmqpError::Transaction`] when a transaction is already open on this handle

@@ -65,9 +65,15 @@ use crate::publisher::{Buffered, ConfirmsPublisher};
 ///     let id = order.id;
 ///     if shipment.message(&Shipment { id }).publish().await.is_err()
 ///         || audit.message(&Audited { id }).publish().await.is_err()
-///         || shipment.commit().await.is_err()
-///         || audit.commit().await.is_err()
 ///     {
+///         let _ = (shipment.abort().await, audit.abort().await);
+///         return HandlerOutcome::retry();
+///     }
+///     if shipment.commit().await.is_err() {
+///         let _ = audit.abort().await;
+///         return HandlerOutcome::retry();
+///     }
+///     if audit.commit().await.is_err() {
 ///         return HandlerOutcome::retry();
 ///     }
 ///     HandlerOutcome::ack()

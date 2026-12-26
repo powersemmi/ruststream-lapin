@@ -61,10 +61,19 @@ use crate::subscriber::LapinSubscriber;
 ///     HandlerOutcome::ack()
 /// }
 ///
+/// // Declares the `dead-letters` exchange and a queue behind it: RabbitMQ discards a message
+/// // dead-lettered to an exchange that is missing or has no queue bound.
+/// #[subscriber(RabbitQueue::new("orders.dead")
+///     .bind(RabbitExchange::fanout("dead-letters"), ""))]
+/// async fn review(event: &OrderPlaced) -> HandlerOutcome {
+///     tracing::error!(event.id, "the order needs a person to look at it");
+///     HandlerOutcome::ack()
+/// }
+///
 /// fn app() -> RustStream {
 ///     let broker = LapinBroker::new("amqp://localhost:5672").declare_topology(true);
 ///     RustStream::new(AppInfo::new("orders", "0.1.0")).with_broker(broker, |b| {
-///         b.include(on_order)
+///         b.include(on_order).include(review)
 ///     })
 /// }
 /// ```
@@ -115,10 +124,17 @@ use crate::subscriber::LapinSubscriber;
 ///     HandlerOutcome::drop()
 /// }
 ///
+/// // Declares `refunds.dead` too: RabbitMQ discards a message dead-lettered to a missing queue.
+/// #[subscriber("refunds.dead")]
+/// async fn review(refund: &Refund) -> HandlerOutcome {
+///     tracing::error!(refund.id, "the refund needs a person to look at it");
+///     HandlerOutcome::ack()
+/// }
+///
 /// fn app() -> RustStream {
 ///     let broker = LapinBroker::new("amqp://localhost:5672").declare_topology(true);
 ///     RustStream::new(AppInfo::new("refunds", "0.1.0")).with_broker(broker, |b| {
-///         b.include(on_refund).dead_letter("refunds.dead")
+///         b.include(on_refund).dead_letter("refunds.dead").include(review)
 ///     })
 /// }
 /// ```

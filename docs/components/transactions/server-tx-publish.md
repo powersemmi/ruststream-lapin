@@ -16,6 +16,7 @@ It pairs into a [`ServerTxPublisher`](api:ruststream_lapin::ServerTxPublisher) o
 Between `begin` and `commit` the messages wait on the broker inside the channel transaction, and the commit publishes them.
 `abort` rolls them back on the server.
 RabbitMQ does not make a commit [atomic](https://www.rabbitmq.com/docs/semantics): one that fails half way may have published a part of the messages.
+RabbitMQ 4.3.9 and later refuse more than `channel_tx_message_max` uncommitted publishes in a transaction, 10000 by default, and close the channel.
 Each commit is a synchronous round trip, which makes the policy slower than [`ConfirmsPublish`](./confirms-publish.md).
 Outside a transaction a publish behaves like a [fire-and-forget](../publishing/index.md) one.
 

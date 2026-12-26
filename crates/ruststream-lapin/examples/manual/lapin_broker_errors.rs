@@ -5,6 +5,7 @@
 //! cargo test --example manual_lapin_broker_errors --features testing
 //! ```
 
+use std::any::type_name;
 use std::process::ExitCode;
 
 use ruststream::runtime::cli::run_main;
@@ -20,6 +21,14 @@ impl OutSlot for Shipments {
     const NAME: &'static str = "Shipments";
     // `Shipment` fixes its destination, so no transform on this slot may name one.
     type Destination = Reads;
+
+    // What `#[publishes(Shipment)]` declares: the document reports the slot's channel and send.
+    fn outgoing() -> Vec<OutgoingMessageMetadata> {
+        vec![OutgoingMessageMetadata::new(
+            Shipment::DESTINATION,
+            type_name::<Shipment>(),
+        )]
+    }
 }
 
 impl PublishedThrough<Shipments> for Shipment {}

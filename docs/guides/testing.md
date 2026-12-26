@@ -85,6 +85,7 @@ A minute of `HOLD` costs nothing.
 The queue has a [`delay`](../components/settlement/delay.md), so the in-process RabbitMQ holds the copy in the waiting queue and releases it to `card-payments` when the delay ends.
 The copy is the broker's, so `published` shows the test's own message alone.
 Each held delivery is recorded as `Outcome::Nack`.
+After three holds the handler gives up with `drop()`, recorded as `Outcome::Drop`, and the queue moves the payment to `card-payments.review`.
 
 ## What the in-process RabbitMQ models
 

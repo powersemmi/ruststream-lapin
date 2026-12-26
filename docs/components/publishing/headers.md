@@ -25,6 +25,7 @@ An AMQP property is a short string of at most 255 bytes, and a longer identity h
 ## Example
 
 The invoice carries the order's reference as its `message-id` property and the tenant in the header table. The billing side reads both from its context.
+An invoice that cannot be sent drops its order, and any other publish failure retries it.
 
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">

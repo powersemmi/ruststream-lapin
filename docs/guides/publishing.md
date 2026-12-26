@@ -41,9 +41,10 @@ It turns an order into one shipment per parcel, published in one transaction, an
 `pack_order` bounds its slot `Out<impl TransactionalPublisher>`, so it mounts only on a policy with transactions.
 `begin` opens a scope, and every shipment published in it waits in the service.
 `commit` publishes them and resolves once RabbitMQ has confirmed each one.
-A parcel without a description aborts the scope, and no shipment of that order leaves.
-A commit that fails returns an error, and the order can be delivered again and packed again.
-Shipments sent before the failure stay published, so their consumers expect duplicates.
+A parcel without a description is the order's own fault: the handler aborts the scope, no shipment of that order leaves, and the order is dropped.
+A failed `begin`, publish or commit may pass, so the order is retried after a delay, which its queue, `RabbitQueue::new("orders").delay(Delay::dlx_ttl())`, waits out on the broker.
+A failed publish aborts the scope first, because a transaction left open refuses the next `begin`.
+A commit that fails half way leaves the shipments already sent published, and the next try sends them again, so whoever reads `shipments` expects duplicates.
 
 RabbitMQ confirms a message once it has taken responsibility for it: written to disk for a persistent message on a durable queue, accepted by a quorum queue's majority.
 RabbitMQ's [confirms guide](https://www.rabbitmq.com/docs/confirms) describes when each message is confirmed.
@@ -119,7 +120,7 @@ A service publishes outside a handler too, for example from an HTTP endpoint, th
 
 ## Testing
 
-The tests in the example file check that an order ships every parcel, that a bad parcel ships none, and which properties each pickup carries, read with `tb.out::<Pickups>()`.
+The tests in the example file check that an order ships every parcel, that a bad parcel ships none, that an order RabbitMQ does not take comes back, and which properties each pickup carries, read with `tb.out::<Pickups>()`.
 The in-process RabbitMQ buffers a transaction until it commits and frames each message as a server would.
 What a confirm means and what a failed channel transaction leaves published are up to the server, so they belong to a [live test](../components/testing/live.md).
 [Testing a RabbitMQ service](testing.md) covers the harness.

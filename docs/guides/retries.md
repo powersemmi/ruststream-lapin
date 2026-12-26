@@ -97,6 +97,7 @@ A quorum queue counts the deliveries of each message itself.
 On `payouts`, the same two steps at the mount site become the queue's `x-delivery-limit` and its dead-letter route.
 The server then moves a payout to `payouts.dead` after its fifth delivery, whether or not a service is running, and the service publishes nothing.
 A retry stays a plain `basic.reject` with requeue.
+A rate limit is different: a busy processor gets `retry_after`, and the delayed copy starts the queue's count again, so `Busy` has no cap.
 
 The arguments reach the queue only where the service declares it, so this needs [`declare_topology(true)`](../components/broker/declare-topology.md).
 On a broker that declares nothing, the service refuses to start: a queue declared elsewhere carries its owner's arguments, and the cap would apply nowhere.

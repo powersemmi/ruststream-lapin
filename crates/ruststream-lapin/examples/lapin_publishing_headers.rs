@@ -6,6 +6,10 @@
 //! cargo run --example lapin_publishing_headers -- run
 //! ```
 
+use std::error::Error;
+use std::iter::successors;
+
+use ruststream_lapin::AmqpError;
 use ruststream_lapin::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -31,17 +35,31 @@ async fn issue_invoice(order: &Order, Out(invoices): Out<impl Publisher>) -> Han
     headers.insert("message-id", order.reference.clone());
     headers.insert("tenant", "acme");
     let invoice = Invoice { order_id: order.id };
-    if let Err(err) = invoices
+    match invoices
         .message(&invoice)
         .with_headers(headers)
         .publish()
         .await
     {
+        Ok(()) => HandlerOutcome::ack(),
         // A reference longer than a short string is refused, and a retry will not shorten it.
-        tracing::error!(order.id, %err, "invoice refused");
-        return HandlerOutcome::drop();
+        Err(err) if cannot_be_sent(&err) => {
+            tracing::error!(order.id, %err, "invoice refused");
+            HandlerOutcome::drop()
+        }
+        // Anything else may pass, so the order comes back.
+        Err(err) => {
+            tracing::warn!(order.id, %err, "invoice not sent");
+            HandlerOutcome::retry()
+        }
     }
-    HandlerOutcome::ack()
+}
+
+/// Whether the publish failed because the message itself cannot be sent. The error of a slot's
+/// publish keeps the AMQP one as its source, whatever the app runs on the publish path.
+fn cannot_be_sent(err: &(dyn Error + 'static)) -> bool {
+    successors(Some(err), |&err| err.source())
+        .any(|err| matches!(err.downcast_ref(), Some(AmqpError::InvalidOptions(_))))
 }
 
 /// The billing side reads both where it reads every header.
@@ -67,13 +85,18 @@ fn app() -> impl App {
 // --8<-- [end:headers]
 
 #[cfg(test)]
+#[path = "../tests/refuse/mod.rs"]
+mod refuse;
+
+#[cfg(test)]
 mod tests {
     use std::error::Error;
 
-    use ruststream::testing::TestApp;
+    use ruststream::testing::{Outcome, TestApp};
     use ruststream_lapin::prelude::*;
 
-    use super::{Invoice, Order, app};
+    use super::refuse::Refuse;
+    use super::{Invoice, Order, app, bill, issue_invoice};
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn both_headers_reach_the_consumer() -> Result<(), Box<dyn Error>> {
@@ -114,6 +137,37 @@ mod tests {
         tb.broker::<LapinBroker>()
             .subscriber("invoices")
             .assert_not_called();
+        tb.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_invoice_that_did_not_leave_is_tried_again() -> Result<(), Box<dyn Error>> {
+        let app = RustStream::new(AppInfo::new("billing", "0.1.0")).with_broker(
+            LapinBroker::new("amqp://localhost:5672"),
+            |b| {
+                b.include(issue_invoice)
+                    .out(DefaultSlot, Publish::default())
+                    .codec(Refuse::publish_number(1))
+                    .include(bill)
+            },
+        );
+        let tb = TestApp::start(app).await?;
+        let order = Order {
+            id: 9,
+            reference: "ord-9".into(),
+        };
+        tb.broker::<LapinBroker>().message(&order).publish().await?;
+        tb.settle().await?;
+
+        assert_eq!(
+            tb.broker::<LapinBroker>().subscriber("orders").outcomes(),
+            [Outcome::Nack, Outcome::Ack],
+        );
+        tb.broker::<LapinBroker>()
+            .published::<Invoice>("invoices")
+            .assert_called_once()
+            .with(&Invoice { order_id: 9 });
         tb.shutdown().await?;
         Ok(())
     }

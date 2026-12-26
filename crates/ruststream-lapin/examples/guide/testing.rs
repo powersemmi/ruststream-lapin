@@ -9,6 +9,7 @@
 
 use std::time::Duration;
 
+use ruststream::runtime::RETRY_COUNT_HEADER;
 use ruststream_lapin::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +21,8 @@ mod live;
 const INSTANT_LIMIT_CENTS: u64 = 100_000;
 /// How long a held payment waits before the service asks the bank again.
 const HOLD: Duration = Duration::from_secs(60);
+/// How many times a payment is held before a person looks at it.
+const MAX_HOLDS: u64 = 3;
 
 #[derive(Debug, PartialEq, Deserialize, Serialize, Outgoing)]
 #[outgoing(name = "card-payments")]
@@ -37,12 +40,18 @@ struct Receipt {
 
 /// Charges a payment and replies with its receipt.
 #[subscriber(RabbitQueue::new("card-payments").delay(Delay::dlx_ttl()), reply)]
-async fn charge(payment: &Payment) -> Result<Receipt, HandlerOutcome> {
+async fn charge(payment: &Payment, ctx: &mut Context<'_>) -> Result<Receipt, HandlerOutcome> {
     if payment.amount_cents == 0 {
         tracing::warn!(payment.id, "payment without an amount dropped");
         return Err(HandlerOutcome::drop());
     }
     if payment.amount_cents > INSTANT_LIMIT_CENTS {
+        // Every delayed copy carries the number of holds behind it.
+        let holds = ctx.headers().get_str(RETRY_COUNT_HEADER);
+        if holds.and_then(|count| count.parse().ok()).unwrap_or(0) >= MAX_HOLDS {
+            tracing::warn!(payment.id, "payment still held, sent to review");
+            return Err(HandlerOutcome::drop());
+        }
         tracing::info!(payment.id, "payment held by the bank");
         return Err(HandlerOutcome::retry_after(HOLD));
     }
@@ -53,11 +62,20 @@ async fn charge(payment: &Payment) -> Result<Receipt, HandlerOutcome> {
     })
 }
 
+/// Reads the payments the service gave up on. This subscription also declares the queue: RabbitMQ
+/// discards a message dead-lettered to a queue that does not exist.
+#[subscriber("card-payments.review")]
+async fn review(payment: &Payment) -> HandlerOutcome {
+    tracing::error!(payment.id, "payment needs a person to look at it");
+    HandlerOutcome::ack()
+}
+
 fn service(broker: LapinBroker) -> RustStream {
     RustStream::new(AppInfo::new("payments", "0.1.0")).with_broker(broker, |b| {
         b.include(charge)
             .dead_letter("card-payments.review")
             .out_reply(Publish::default())
+            .include(review)
     })
 }
 
@@ -76,7 +94,7 @@ mod tests {
     use ruststream::testing::{Outcome, TestApp};
     use ruststream_lapin::prelude::*;
 
-    use super::{HOLD, Payment, Receipt, live, service};
+    use super::{HOLD, MAX_HOLDS, Payment, Receipt, live, service};
 
     // --8<-- [start:in_process]
     #[tokio::test]
@@ -130,6 +148,9 @@ mod tests {
             .assert_called_once()
             .settled(HandlerOutcome::drop());
         tb.broker::<LapinBroker>()
+            .subscriber("card-payments.review")
+            .assert_called_once();
+        tb.broker::<LapinBroker>()
             .published::<Receipt>("card-receipts")
             .assert_not_called();
         tb.shutdown().await?;
@@ -139,7 +160,7 @@ mod tests {
 
     // --8<-- [start:held]
     #[tokio::test(start_paused = true)]
-    async fn a_held_payment_comes_back_after_the_hold() -> Result<(), Box<dyn Error>> {
+    async fn a_held_payment_goes_to_review_after_the_last_hold() -> Result<(), Box<dyn Error>> {
         let broker = LapinBroker::new("amqp://localhost:5672").declare_topology(true);
         let tb = TestApp::start(service(broker)).await?;
         let held = Payment {
@@ -154,18 +175,25 @@ mod tests {
             .settled(HandlerOutcome::retry_after(HOLD));
 
         // The waiting queue holds the copy and releases it to `card-payments` after `HOLD`.
-        tb.advance(HOLD).await?;
+        for _ in 0..MAX_HOLDS {
+            tb.advance(HOLD).await?;
+        }
         tb.broker::<LapinBroker>()
             .subscriber("card-payments")
-            .assert_called(2)
+            .assert_called(4)
             .with(&held);
+        // The last delivery is given up on: the queue moves it to `card-payments.review`.
         assert_eq!(
             tb.broker::<LapinBroker>()
                 .subscriber("card-payments")
                 .outcomes(),
-            [Outcome::Nack, Outcome::Nack],
+            [Outcome::Nack, Outcome::Nack, Outcome::Nack, Outcome::Drop],
         );
-        // The broker kept the copy: the one publish to `card-payments` is the test's own.
+        tb.broker::<LapinBroker>()
+            .subscriber("card-payments.review")
+            .assert_called_once()
+            .with(&held);
+        // The broker kept the copies: the one publish to `card-payments` is the test's own.
         tb.broker::<LapinBroker>()
             .published::<Payment>("card-payments")
             .assert_called_once();
