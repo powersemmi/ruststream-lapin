@@ -39,6 +39,7 @@ It has no cap, so `max_attempts(n)` stops the service at startup; a quorum queue
 ## Example
 
 The order queue is bound to a topic exchange and dead-letters to `orders.failed`; an order that fails once is placed on its redelivery.
+A message that cannot be read as an order leaves through `orders.failed` to the queue `orders.unreadable`, which a second subscription declares and reads as bytes.
 The price queue belongs to this instance alone.
 
 <Tabs groupId="api">

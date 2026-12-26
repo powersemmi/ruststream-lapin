@@ -27,6 +27,7 @@ No AMQP close handshake is reported for a connection that was unavailable at shu
 ## Example
 
 A heartbeat task takes its publisher at startup and runs past the service's shutdown; its first publish after the shutdown fails with `AmqpError::Closed`, and the task ends.
+A beat that fails for another reason is skipped, and the task goes on.
 
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">

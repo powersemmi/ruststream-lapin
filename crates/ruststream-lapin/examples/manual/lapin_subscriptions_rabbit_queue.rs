@@ -5,6 +5,7 @@
 //! cargo test --example manual_lapin_subscriptions_rabbit_queue --features testing
 //! ```
 
+use std::convert::Infallible;
 use std::future::ready;
 use std::process::ExitCode;
 
@@ -35,12 +36,49 @@ impl Handle<Order, (), (), AmqpContext> for Place {
     }
 }
 
-/// A durable queue fed by the topic exchange `events`; a dropped order leaves through
-/// `orders.failed`.
+/// A durable queue fed by the topic exchange `events`; an order that cannot be read is dropped
+/// and leaves through `orders.failed`.
 fn orders() -> RabbitQueue {
     RabbitQueue::new("orders")
         .bind(RabbitExchange::topic("events"), "order.*")
         .dead_letter_exchange("orders.failed")
+}
+
+/// The bytes of a message that is not an order.
+struct Unreadable<'a>(&'a [u8]);
+
+impl Deserialized for Unreadable<'_> {
+    type Output<'a> = Unreadable<'a>;
+    type Error = Infallible;
+
+    fn from_payload(payload: &[u8]) -> Result<Unreadable<'_>, Self::Error> {
+        Ok(Unreadable(payload))
+    }
+}
+
+impl Input for Unreadable<'_> {
+    type Axis = SoloDeserialized<Unreadable<'static>>;
+}
+
+struct Inspect;
+
+impl<'p> Handle<Unreadable<'p>> for Inspect {
+    fn handle(
+        &self,
+        message: &Unreadable<'p>,
+        _outs: &(),
+        _ctx: &mut Context<'_>,
+    ) -> impl Future<Output = Result<(), HandlerOutcome>> {
+        let text = String::from_utf8_lossy(message.0);
+        tracing::error!(%text, "not an order");
+        ready(Ok(()))
+    }
+}
+
+/// Declares `orders.failed` and a queue behind it: RabbitMQ discards a message dead-lettered to an
+/// exchange that is missing or has no queue bound.
+fn unreadable() -> RabbitQueue {
+    RabbitQueue::new("orders.unreadable").bind(RabbitExchange::fanout("orders.failed"), "")
 }
 
 struct Refresh;
@@ -71,6 +109,7 @@ fn app() -> impl App {
     let broker = LapinBroker::new("amqp://localhost:5672").declare_topology(true);
     RustStream::new(AppInfo::new("orders", "0.1.0")).with_broker(broker, |b| {
         b.include(subscriber(orders(), Place).build())
+            .include(subscriber(unreadable(), Inspect).build())
             .include(subscriber(prices(), Refresh).build())
     })
 }
@@ -135,6 +174,27 @@ mod tests {
             .subscriber("orders")
             .assert_called(2)
             .settled(HandlerOutcome::ack());
+        tb.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_order_that_cannot_be_read_is_kept() -> Result<(), Box<dyn Error>> {
+        /// What a foreign publisher may send.
+        #[derive(Outgoing, Serialized)]
+        #[outgoing(name = "orders")]
+        struct Garbled(&'static [u8]);
+
+        let tb = TestApp::start(app()).await?;
+        tb.broker::<LapinBroker>()
+            .message(&Garbled(b"not an order"))
+            .publish()
+            .await?;
+
+        tb.broker::<LapinBroker>()
+            .subscriber("orders.unreadable")
+            .assert_called_once()
+            .with_raw(b"not an order");
         tb.shutdown().await?;
         Ok(())
     }

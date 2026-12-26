@@ -127,7 +127,9 @@ impl Handle<Payout, (), (), (), Clients> for SendPayout {
     ) -> Result<(), HandlerOutcome> {
         match ctx.state().processor.refund(&payout.card).await {
             Ok(()) => Ok(()),
-            Err(Refusal::Busy | Refusal::Unavailable) => Err(HandlerOutcome::retry()),
+            // A rate limit passes with time; a silent processor spends one of the five attempts.
+            Err(Refusal::Busy) => Err(HandlerOutcome::retry_after(BACKOFF)),
+            Err(Refusal::Unavailable) => Err(HandlerOutcome::retry()),
             Err(Refusal::Declined) => Err(HandlerOutcome::drop()),
         }
     }
@@ -135,7 +137,7 @@ impl Handle<Payout, (), (), (), Clients> for SendPayout {
 
 /// Payouts live in a quorum queue, which counts their deliveries itself.
 fn payouts_queue() -> RabbitQuorumQueue {
-    RabbitQuorumQueue::new("payouts")
+    RabbitQuorumQueue::new("payouts").delay(Delay::dlx_ttl())
 }
 // --8<-- [end:payout]
 
@@ -276,6 +278,41 @@ mod tests {
         // The server moved it: the service published nothing to the dead-letter queue.
         tb.broker::<LapinBroker>()
             .published::<Refund>("refunds.dead")
+            .assert_not_called();
+        tb.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_processor_does_not_spend_the_payout_cap() -> Result<(), Box<dyn Error>> {
+        // Busy more often than the five deliveries the queue allows.
+        let tb = TestApp::with_state(app(), |_| with_processor(7, false)).await?;
+        let payout = Payout {
+            id: 5,
+            card: "4242".to_owned(),
+            amount_cents: 9_000,
+        };
+
+        tb.broker::<LapinBroker>()
+            .message(&payout)
+            .to("payouts")
+            .publish()
+            .await?;
+        tb.broker::<LapinBroker>()
+            .subscriber("payouts")
+            .assert_called_once()
+            .settled(HandlerOutcome::retry_after(BACKOFF));
+
+        for _ in 0..7 {
+            tb.advance(BACKOFF).await?;
+        }
+
+        tb.broker::<LapinBroker>()
+            .subscriber("payouts")
+            .assert_called(8)
+            .settled(HandlerOutcome::ack());
+        tb.broker::<LapinBroker>()
+            .subscriber("payouts.dead")
             .assert_not_called();
         tb.shutdown().await?;
         Ok(())

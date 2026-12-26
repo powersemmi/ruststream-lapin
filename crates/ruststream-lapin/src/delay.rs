@@ -37,6 +37,7 @@ use crate::error::AmqpError;
 /// ```
 /// use std::time::Duration;
 ///
+/// use ruststream::runtime::RETRY_COUNT_HEADER;
 /// use ruststream_lapin::prelude::*;
 /// use serde::Deserialize;
 ///
@@ -46,20 +47,32 @@ use crate::error::AmqpError;
 ///     paid: bool,
 /// }
 ///
-/// // An unpaid order waits a minute in `orders.retry` on the broker, then comes back here.
+/// // An unpaid order waits a minute in `orders.retry` on the broker, then comes back here. After
+/// // ten waits the service gives up on it, and the queue moves it to `orders.unpaid`.
 /// #[subscriber(RabbitQueue::new("orders").delay(Delay::dlx_ttl()))]
-/// async fn fulfil(order: &Order) -> HandlerOutcome {
+/// async fn fulfil(order: &Order, ctx: &mut Context<'_>) -> HandlerOutcome {
 ///     if !order.paid {
+///         let waits = ctx.headers().get_str(RETRY_COUNT_HEADER);
+///         if waits.and_then(|count| count.parse().ok()).unwrap_or(0) >= 10 {
+///             return HandlerOutcome::drop();
+///         }
 ///         return HandlerOutcome::retry_after(Duration::from_mins(1));
 ///     }
 ///     tracing::info!(order.id, "fulfilling");
 ///     HandlerOutcome::ack()
 /// }
 ///
+/// // Declares `orders.unpaid` too: RabbitMQ discards a message dead-lettered to a missing queue.
+/// #[subscriber("orders.unpaid")]
+/// async fn cancel(order: &Order) -> HandlerOutcome {
+///     tracing::warn!(order.id, "never paid, cancelling");
+///     HandlerOutcome::ack()
+/// }
+///
 /// fn app() -> RustStream {
 ///     let broker = LapinBroker::new("amqp://localhost:5672").declare_topology(true);
 ///     RustStream::new(AppInfo::new("orders", "0.1.0")).with_broker(broker, |b| {
-///         b.include(fulfil)
+///         b.include(fulfil).dead_letter("orders.unpaid").include(cancel)
 ///     })
 /// }
 /// ```
