@@ -14,10 +14,12 @@
 
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use futures::StreamExt;
 use lapin::options::{
-    BasicGetOptions, BasicPublishOptions, BasicRejectOptions, ConfirmSelectOptions,
-    QueueDeclareOptions, QueueDeleteOptions,
+    BasicCancelOptions, BasicConsumeOptions, BasicGetOptions, BasicPublishOptions,
+    BasicRejectOptions, ConfirmSelectOptions, QueueDeclareOptions, QueueDeleteOptions,
 };
 use lapin::types::{DecimalValue, FieldArray, LongString, ShortString};
 use lapin::{BasicProperties, Channel, Connection, ConnectionProperties};
@@ -25,12 +27,15 @@ use ruststream::Outgoing;
 use ruststream::testing::TestApp;
 use ruststream_lapin::prelude::*;
 use serde::{Deserialize, Serialize};
+use tokio::time::timeout;
 
 use crate::live;
 
 fn amqp_url() -> Option<String> {
     live::url("AMQP_TEST_URL")
 }
+
+const WAIT: Duration = Duration::from_secs(5);
 
 /// The queue a foreign producer publishes typed headers to.
 const FOREIGN: &str = "ruststream-typed-headers.foreign";
@@ -187,14 +192,30 @@ async fn the_servers_dead_letter_record_reaches_the_handler() {
         .basic_reject(message.delivery_tag, BasicRejectOptions { requeue: false })
         .await
         .expect("basic.reject");
-    // The queue handles this channel's frames in order, so by the time it answers the declare it
-    // has handled the rejection and handed the copy to the dead-letter queue.
-    assert_eq!(declare(&channel, REJECTED, arguments_to_dead()).await, 0);
-    assert_eq!(
-        declare(&channel, REJECTED_DEAD, FieldTable::default()).await,
-        1,
-        "the server dead-lettered the message",
-    );
+    // The server dead-letters on its own time, so the test waits for the copy to be pushed to it,
+    // and then hands it back, record and all, for the service to consume. The hand-back reaches
+    // the queue before the channel is closed, ahead of anything the service publishes there.
+    let mut copies = channel
+        .basic_consume(
+            REJECTED_DEAD.into(),
+            ShortString::default(),
+            BasicConsumeOptions::default(),
+            FieldTable::default(),
+        )
+        .await
+        .expect("basic.consume");
+    let copy = timeout(WAIT, copies.next())
+        .await
+        .expect("the server dead-letters within the timeout")
+        .expect("the consumer keeps streaming")
+        .expect("delivery ok");
+    channel
+        .basic_cancel(copies.tag(), BasicCancelOptions::default())
+        .await
+        .expect("basic.cancel");
+    copy.reject(BasicRejectOptions { requeue: true })
+        .await
+        .expect("hand the copy back");
     client.close(200, "OK".into()).await.expect("client close");
 
     let seen = Seen::default();

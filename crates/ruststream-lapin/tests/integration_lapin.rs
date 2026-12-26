@@ -1256,7 +1256,7 @@ async fn ctx_di(
             return HandlerOutcome::ack();
         }
     }
-    probe.done.notify_waiters();
+    probe.done.notify_one();
     HandlerOutcome::ack()
 }
 

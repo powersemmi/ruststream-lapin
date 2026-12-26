@@ -12,18 +12,29 @@
 
 #![cfg(any(feature = "plugin-consistent-hash", feature = "plugin-dme"))]
 
+#[cfg(feature = "plugin-consistent-hash")]
+use std::pin::pin;
 use std::process::id;
 use std::time::Duration;
 
 use futures::StreamExt;
+#[cfg(feature = "plugin-consistent-hash")]
+use futures::stream::select;
 use lapin::options::ExchangeDeleteOptions;
 use ruststream::{
     Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, Publisher, Settle, Subscriber,
 };
+#[cfg(feature = "plugin-consistent-hash")]
+use ruststream_lapin::LapinSubscriber;
 use ruststream_lapin::{LapinBroker, LapinPublish, RabbitQueue};
 use tokio::time::timeout as timeout_future;
 
 use crate::live;
+
+#[cfg(feature = "plugin-consistent-hash")]
+const WAIT: Duration = Duration::from_secs(5);
+#[cfg(feature = "plugin-consistent-hash")]
+const SILENCE: Duration = Duration::from_millis(200);
 
 /// The plugin stand's address, or `None` to skip. Under `RUSTSTREAM_REQUIRE_LIVE` a missing
 /// address fails the suite instead of skipping it.
@@ -38,16 +49,27 @@ fn unique(base: &str) -> String {
     format!("ruststream-plugin.{base}.{}-{n}", id())
 }
 
-/// Drains everything a subscriber delivers within a short quiet window, acking each.
+/// Takes `total` deliveries off the two shards together, acking each, and returns how many each
+/// shard got. Both are read at once, so neither is given up on while the other still receives.
 #[cfg(feature = "plugin-consistent-hash")]
-async fn drain(sub: &mut ruststream_lapin::LapinSubscriber) -> u32 {
-    let mut stream = Box::pin(sub.stream());
-    let mut count = 0;
-    while let Ok(Some(Ok(msg))) = timeout_future(Duration::from_millis(300), stream.next()).await {
-        count += 1;
-        msg.ack().await.expect("ack");
+async fn drain(a: &mut LapinSubscriber, b: &mut LapinSubscriber, total: u32) -> [u32; 2] {
+    let first = pin!(a.stream().map(|delivery| (0, delivery)));
+    let second = pin!(b.stream().map(|delivery| (1, delivery)));
+    let mut deliveries = select(first, second);
+    let mut got = [0; 2];
+    for _ in 0..total {
+        let (shard, delivery) = timeout_future(WAIT, deliveries.next())
+            .await
+            .expect("delivery within timeout")
+            .expect("the shards keep streaming");
+        delivery.expect("delivery ok").ack().await.expect("ack");
+        got[shard] += 1;
     }
-    count
+    assert!(
+        timeout_future(SILENCE, deliveries.next()).await.is_err(),
+        "the shards delivered more than was published",
+    );
+    got
 }
 
 /// A consistent-hash exchange should split published messages across the queues bound to it, so
@@ -105,14 +127,8 @@ async fn consistent_hash_exchange_distributes_across_shards() {
             .expect("publish");
     }
 
-    let got_a = drain(&mut a).await;
-    let got_b = drain(&mut b).await;
+    let [got_a, got_b] = drain(&mut a, &mut b, total).await;
 
-    assert_eq!(
-        got_a + got_b,
-        total,
-        "every message must reach exactly one shard"
-    );
     assert!(
         got_a > 0,
         "shard a received nothing: hash did not distribute"
@@ -175,14 +191,8 @@ async fn a_consistent_hash_exchange_keeps_one_key_on_one_shard() {
             .expect("publish");
     }
 
-    let got_a = drain(&mut a).await;
-    let got_b = drain(&mut b).await;
+    let [got_a, got_b] = drain(&mut a, &mut b, total).await;
 
-    assert_eq!(
-        got_a + got_b,
-        total,
-        "every message must reach exactly one shard"
-    );
     assert!(
         got_a == total || got_b == total,
         "one routing key must stay on one shard, got {got_a} and {got_b}",
