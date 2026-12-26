@@ -344,7 +344,7 @@ impl Settlement {
         }
         self.open("basic.ack")?;
         let options = convert::redelivery_options(&delivery.headers);
-        let headers = convert::properties_for_publish(&counted_again(&delivery.headers), &options)
+        let headers = convert::properties_for_copy(&counted_again(&delivery.headers), &options)
             .map(|properties| convert::headers_from_properties(&properties))
             .map_err(|err| AckError::Broker(Box::new(err)))?;
         // The waiting queue dead-letters the copy back through the default exchange under the

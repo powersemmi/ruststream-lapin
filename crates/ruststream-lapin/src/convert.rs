@@ -9,6 +9,7 @@
 //! call site. A delivery still reports them back as headers, under [`PRIORITY_HEADER`] and
 //! [`EXPIRATION_HEADER`], so a handler reads them where it reads everything else.
 
+use std::fmt::Display;
 use std::str::from_utf8;
 use std::time::Duration;
 
@@ -46,11 +47,30 @@ pub(crate) fn counter(value: &AMQPValue) -> Option<u64> {
 }
 
 pub(crate) fn short(value: &str, what: &str) -> Result<ShortString, AmqpError> {
-    ShortString::try_new(value).map_err(|err| {
+    ShortString::try_new(value).map_err(|err| not_short(value, what, &err))
+}
+
+fn not_short(value: &str, what: &str, reason: &dyn Display) -> AmqpError {
+    AmqpError::InvalidOptions(format!(
+        "{what} {value:?} is not a valid short string: {reason}"
+    ))
+}
+
+/// What a native property can carry: text of at most 255 bytes with no NUL byte.
+///
+/// The NUL is refused here because the frame serialiser fails on it without saying which string
+/// held it.
+fn property(value: &[u8], what: &str) -> Result<ShortString, AmqpError> {
+    let value = from_utf8(value).map_err(|err| {
         AmqpError::InvalidOptions(format!(
-            "{what} {value:?} is not a valid short string: {err}"
+            "{what} is not valid UTF-8, and the AMQP property it rides in is a string: {err}"
         ))
-    })
+    })?;
+    let property = short(value, what)?;
+    if value.contains('\0') {
+        return Err(not_short(value, what, &"it holds a NUL byte"));
+    }
+    Ok(property)
 }
 
 /// The settings a redelivered copy of `headers` carries: the priority the original delivery
@@ -86,9 +106,43 @@ pub(crate) fn expiration_millis(ttl: Duration) -> ShortString {
 /// Builds publish properties from `headers` and the resolved per-message `options`.
 ///
 /// `options` is the call site's settings over the policy's, already resolved by the publisher.
+///
+/// # Errors
+///
+/// [`AmqpError::InvalidOptions`] for a header name or a property header the frame cannot carry.
 pub(crate) fn properties_for_publish(
     headers: &HeaderMap,
     options: &LapinPublishOptions,
+) -> Result<BasicProperties, AmqpError> {
+    properties_from(headers, options, Unfit::Refuse)
+}
+
+/// The properties of a delayed copy of a delivery.
+///
+/// A property header the property cannot carry came to the delivery in the header table, where a
+/// foreign publisher put it, and the copy carries it there again, byte for byte.
+///
+/// # Errors
+///
+/// [`AmqpError::InvalidOptions`] for a header name the frame cannot carry.
+pub(crate) fn properties_for_copy(
+    headers: &HeaderMap,
+    options: &LapinPublishOptions,
+) -> Result<BasicProperties, AmqpError> {
+    properties_from(headers, options, Unfit::KeepInTable)
+}
+
+/// What happens to a property header whose value the property cannot carry.
+#[derive(Clone, Copy)]
+enum Unfit {
+    Refuse,
+    KeepInTable,
+}
+
+fn properties_from(
+    headers: &HeaderMap,
+    options: &LapinPublishOptions,
+    unfit: Unfit,
 ) -> Result<BasicProperties, AmqpError> {
     let mut properties =
         BasicProperties::default().with_delivery_mode(if options.persistent.unwrap_or(true) {
@@ -104,20 +158,33 @@ pub(crate) fn properties_for_publish(
         properties = properties.with_expiration(expiration_millis(ttl));
     }
 
-    if let Some(value) = headers.content_type() {
-        properties = properties.with_content_type(short(value, "content-type header")?);
+    let mut table = FieldTable::default();
+    let mut native = |name: &'static str, what: &str| {
+        let Some(value) = headers.get(name) else {
+            return Ok(None);
+        };
+        match (property(value, what), unfit) {
+            (Ok(property), _) => Ok(Some(property)),
+            (Err(err), Unfit::Refuse) => Err(err),
+            (Err(_), Unfit::KeepInTable) => {
+                table.insert(ShortString::from(name), AMQPValue::LongString(value.into()));
+                Ok(None)
+            }
+        }
+    };
+    if let Some(value) = native("content-type", "content-type header")? {
+        properties = properties.with_content_type(value);
     }
-    if let Some(value) = headers.correlation_id() {
-        properties = properties.with_correlation_id(short(value, "correlation-id header")?);
+    if let Some(value) = native("correlation-id", "correlation-id header")? {
+        properties = properties.with_correlation_id(value);
     }
-    if let Some(value) = headers.reply_to() {
-        properties = properties.with_reply_to(short(value, "reply-to header")?);
+    if let Some(value) = native("reply-to", "reply-to header")? {
+        properties = properties.with_reply_to(value);
     }
-    if let Some(value) = headers.message_id() {
-        properties = properties.with_message_id(short(value, "message-id header")?);
+    if let Some(value) = native("message-id", "message-id header")? {
+        properties = properties.with_message_id(value);
     }
 
-    let mut table = FieldTable::default();
     for (name, value) in headers.iter() {
         if PROPERTY_HEADERS.contains(&name) {
             continue;
@@ -258,6 +325,39 @@ mod tests {
         let err =
             properties_for_publish(&headers, &persistent_defaults()).expect_err("over 255 bytes");
         assert!(matches!(err, AmqpError::InvalidOptions(_)));
+    }
+
+    // A short string is text, so a binary value has no property to ride in; skipping it would
+    // publish the message without the header and report success.
+    #[test]
+    fn a_property_header_that_is_not_utf8_is_refused_by_name() {
+        for name in PROPERTY_HEADERS {
+            let mut headers = HeaderMap::new();
+            headers.insert(name, Bytes::from_static(&[b'a', 0xff]));
+
+            let err =
+                properties_for_publish(&headers, &persistent_defaults()).expect_err("not UTF-8");
+            let AmqpError::InvalidOptions(message) = err else {
+                panic!("{name}: {err}");
+            };
+            assert!(message.contains(&format!("{name} header")), "{message}");
+            assert!(message.contains("UTF-8"), "{message}");
+        }
+    }
+
+    // The frame serialiser refuses a NUL byte without saying which string held it.
+    #[test]
+    fn a_nul_byte_is_refused_by_name() {
+        for name in PROPERTY_HEADERS {
+            let mut headers = HeaderMap::new();
+            headers.insert(name, Bytes::from_static(b"a\0b"));
+
+            let err =
+                properties_for_publish(&headers, &persistent_defaults()).expect_err("a NUL byte");
+            let message = err.to_string();
+            assert!(message.contains(&format!("{name} header")), "{message}");
+            assert!(message.contains("NUL"), "{message}");
+        }
     }
 
     #[test]

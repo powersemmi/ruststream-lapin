@@ -8,6 +8,7 @@
 //!
 //! Every test is a no-op unless `AMQP_TEST_URL` points at a broker (see `just test-brokers`).
 
+use std::iter::once;
 use std::process::id;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -19,7 +20,8 @@ use lapin::types::{FieldTable, ShortString};
 use lapin::{Channel, Connection, ConnectionProperties, Consumer};
 use ruststream::runtime::PublishExt;
 use ruststream::{
-    Broker, ConnectedBroker, IncomingMessage, Outgoing, Serialized, Settle, Subscriber,
+    Broker, ConnectedBroker, HeaderMap, IncomingMessage, Outgoing, OutgoingMessage, Publisher,
+    Serialized, Settle, Subscriber,
 };
 use ruststream_lapin::{
     AMQPValue, AmqpError, LapinBroker, LapinMessage, LapinPublish, LapinPublishSteps, LapinRequest,
@@ -390,4 +392,83 @@ async fn the_delivery_mode_is_the_one_the_policy_and_the_step_asked_for() {
         .await
         .expect("inspect close");
     delete_queues(&url, &[&queue]).await;
+}
+
+// A binary value in a header that rides as an AMQP property is refused before anything is sent:
+// the first delivery the queue hands out is the one published after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_binary_property_header_is_refused_and_nothing_arrives() {
+    let Some(url) = amqp_url() else { return };
+    let queue = unique("binary-header");
+    declare_and_leave(&url, RabbitQueue::new(&queue)).await;
+
+    let broker = LapinBroker::new(url.clone())
+        .connect()
+        .await
+        .expect("connect");
+    let publisher = broker.publisher(LapinPublish::default().confirms());
+    let mut headers = HeaderMap::new();
+    headers.insert("correlation-id", vec![0xff_u8]);
+    let err = publisher
+        .publish(
+            OutgoingMessage::new(&queue, b"refused".as_slice()).with_headers(headers),
+            None,
+        )
+        .await
+        .expect_err("a binary correlation id has no property to ride in");
+    assert!(
+        matches!(err.error(), AmqpError::InvalidOptions(_)),
+        "got {err}"
+    );
+    publisher
+        .publish(OutgoingMessage::new(&queue, b"marker".as_slice()), None)
+        .await
+        .expect("publish the marker");
+
+    let mut subscriber = broker
+        .subscribe(RabbitQueue::new(&queue))
+        .await
+        .expect("subscribe");
+    let mut stream = Box::pin(subscriber.stream());
+    let first = next(&mut stream).await;
+    assert_eq!(first.payload(), b"marker");
+    first.ack().await.expect("ack");
+
+    drop(stream);
+    drop(subscriber);
+    broker.shutdown().await.expect("shutdown");
+    delete_queues(&url, &[&queue]).await;
+}
+
+// The frame serialiser refuses a NUL byte in any name, and the publish reports it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_nul_byte_in_a_name_fails_the_publish() {
+    let Some(url) = amqp_url() else { return };
+    for (what, exchange, key, headers) in [
+        ("routing key", "", "a\0b", HeaderMap::new()),
+        (
+            "header name",
+            "",
+            "orders",
+            once(("x-a\0b", b"v".as_slice())).collect(),
+        ),
+        ("exchange name", "a\0b", "orders", HeaderMap::new()),
+    ] {
+        // A connection of its own: a frame that fails to serialise may take it down.
+        let broker = LapinBroker::new(url.clone())
+            .connect()
+            .await
+            .expect("connect");
+        let err = broker
+            .publisher(LapinPublish::default().exchange(exchange))
+            .publish(OutgoingMessage::new(key, b"x").with_headers(headers), None)
+            .await
+            .expect_err(what);
+        assert!(
+            matches!(err.error(), AmqpError::Publish(_)),
+            "{what}: got {err}"
+        );
+        // Whether the client still closes cleanly is not this test's subject.
+        let _ = broker.shutdown().await;
+    }
 }
