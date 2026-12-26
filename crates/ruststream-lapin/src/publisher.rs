@@ -108,6 +108,11 @@ pub(crate) async fn do_publish(
 /// Paired from [`LapinPublish`](crate::LapinPublish), so it always has a connection. It aliases
 /// that connection, though, and may outlive it: after the broker shuts down every publish
 /// reports [`AmqpError::Closed`] instead of silently succeeding against a dead connection.
+///
+/// The `content-type`, `correlation-id`, `reply-to` and `message-id` headers ride in the AMQP
+/// properties of those names, which are strings. A value that is not UTF-8, holds a NUL byte or
+/// is over 255 bytes fails the publish with [`AmqpError::InvalidOptions`] naming the header, on
+/// this publisher as on every other of the crate.
 #[derive(Debug, Clone)]
 pub struct LapinPublisher {
     link: Link,

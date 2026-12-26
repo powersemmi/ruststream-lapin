@@ -294,3 +294,85 @@ async fn a_delayed_retry_with_no_delayed_exchange_refuses_to_start() {
     connected.shutdown().await.expect("shutdown");
     delete_queues(&url, &[&queue]).await;
 }
+
+// A foreign publisher may put into the header table, under the name of a property, a value no
+// property can carry. The copy carries it where the original did, byte for byte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delayed_retry_keeps_a_header_no_property_can_carry() {
+    let Some(url) = amqp_url() else { return };
+    let queue = unique("binary-table-header");
+    let waiting = format!("{queue}.retry");
+    let connected = LapinBroker::new(url.clone())
+        .declare_topology(true)
+        .connect()
+        .await
+        .expect("connect");
+    let mut subscriber = connected
+        .subscribe(RabbitQueue::new(&queue).delay(Delay::dlx_ttl()))
+        .await
+        .expect("subscribe");
+
+    let binary = vec![0xff_u8, 0, 0x01];
+    let long = vec![b'm'; 300];
+    let mut table = FieldTable::default();
+    for (name, value) in [("correlation-id", &binary), ("message-id", &long)] {
+        table.insert(
+            ShortString::from(name),
+            AMQPValue::LongString(value.clone().into()),
+        );
+    }
+    let foreign = Connection::connect(&url, ConnectionProperties::default())
+        .await
+        .expect("foreign connect");
+    foreign
+        .create_channel()
+        .await
+        .expect("foreign channel")
+        .basic_publish(
+            ShortString::default(),
+            queue.as_str().into(),
+            BasicPublishOptions::default(),
+            b"later",
+            BasicProperties::default().with_headers(table),
+        )
+        .await
+        .expect("foreign publish");
+    foreign
+        .close(200, "OK".into())
+        .await
+        .expect("foreign close");
+
+    let mut stream = Box::pin(subscriber.stream());
+    // The delivery as published, then the copy of it, then the copy of that copy.
+    for round in 0..3 {
+        let delivery = timeout_future(WAIT, stream.next())
+            .await
+            .expect("delivery within timeout")
+            .expect("stream has next")
+            .expect("delivery ok");
+        assert_eq!(delivery.payload(), b"later");
+        assert_eq!(
+            delivery.headers().get("correlation-id"),
+            Some(binary.as_slice()),
+            "round {round}"
+        );
+        assert_eq!(
+            delivery.headers().get("message-id"),
+            Some(long.as_slice()),
+            "round {round}"
+        );
+        if round < 2 {
+            delivery
+                .nack_after(Duration::from_millis(100))
+                .await
+                .expect("the waiting queue takes the copy");
+        } else {
+            delivery.ack().await.expect("ack");
+        }
+    }
+
+    drop(stream);
+    drop(subscriber);
+    connected.shutdown().await.expect("shutdown");
+    delete_queues(&url, &[&queue, &waiting]).await;
+}
