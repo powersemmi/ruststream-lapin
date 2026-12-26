@@ -51,7 +51,8 @@ jobs:
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
               - 'rustfmt.toml'
-              # the stands the broker-integration and plugin-integration jobs start
+              # the recipe the broker-integration job runs, and the stands it starts
+              - 'justfile'
               - 'docker-compose.test.yml'
               - 'docker/**'
               - '.github/workflows/ci.yml'
@@ -312,8 +313,8 @@ jobs:
       - name: cargo check (benchmarks)
         run: cargo check -p ruststream-lapin-bench --all-targets
 
-      # The in-process suite: the live tests skip themselves without AMQP_TEST_URL, and the
-      # broker-integration and plugin-integration jobs run them against RabbitMQ.
+      # The in-process suite: the live tests skip themselves without a broker address, and the
+      # broker-integration job runs them against RabbitMQ.
       - name: cargo test (in-process only, no live broker)
         # `--tests` and not every target: the examples' tests are modules of one test binary, so
         # an example needs no binary of its own, and clippy has already compiled each one.
@@ -418,64 +419,17 @@ jobs:
           # Saved from main only: a pull request reuses main's cache and never replaces it.
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # `--wait` blocks until the healthcheck reports the node ready.
-      - name: Start RabbitMQ
-        run: docker compose -f docker-compose.test.yml up -d --wait
-
-      # RUSTSTREAM_REQUIRE_LIVE is this job's contract with the suites: a broker is up, so a test
-      # that skips is a defect rather than a convenience. Without it a live test returns before
-      # its first assertion and reports ok, which reads exactly like a run that did the work.
-      # Every test target of the crate, rather than a list kept by hand: the retry suite was
-      # gated on this address and never given it here, so it reported ok in every run without
-      # reaching a broker, and a new live file would have been as easy to forget. The plugin
-      # suite compiles to nothing without its own features, so it cannot demand the second stand
-      # from this job.
-      - name: Run the RabbitMQ suites against the live node
-        env:
-          AMQP_TEST_URL: amqp://127.0.0.1:5672
-          RUSTSTREAM_REQUIRE_LIVE: "1"
-        run: cargo test -p ruststream-lapin --features testing,asyncapi --tests -- --test-threads=1
-
-      - name: Stop RabbitMQ
-        if: always()
-        run: docker compose -f docker-compose.test.yml down -v
-
-  plugin-integration:
-    name: "Plugin integration (RabbitMQ + plugins)"
-    needs: changes
-    if: ${{ needs.changes.outputs.rust == 'true' }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
+      - name: Install just
+        uses: taiki-e/install-action@v2
         with:
-          persist-credentials: false
+          tool: just
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-        with:
-          # Saved from main only: a pull request reuses main's cache and never replaces it.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      # Builds the plugin-enabled image (consistent-hash + delayed-message-exchange) and waits
-      # for it to be healthy.
-      - name: Start the plugin-enabled RabbitMQ
-        run: docker compose -f docker-compose.test.yml --profile plugins up -d --wait rabbitmq-plugins
-
-      # The plugin stand has an address of its own, so it needs the same contract: this job's
-      # three tests are the only ones that ever exercise the two plugins.
-      - name: Run plugin feature tests
-        env:
-          AMQP_PLUGINS_TEST_URL: amqp://127.0.0.1:5673
-          RUSTSTREAM_REQUIRE_LIVE: "1"
-        run: |
-          cargo test -p ruststream-lapin --features plugin-consistent-hash,plugin-dme --test suite plugins_lapin:: -- --test-threads=1
-
-      - name: Stop the plugin-enabled RabbitMQ
-        if: always()
-        run: docker compose -f docker-compose.test.yml --profile plugins down -v
+      # The recipe starts both stands, the plain broker and the plugin-enabled one, runs the whole
+      # suite against them and stops them. It sets RUSTSTREAM_REQUIRE_LIVE: with a broker up, a
+      # test that skips is a defect, because a live test that returns early reports ok.
+      - name: Run the live suite against both RabbitMQ stands
+        timeout-minutes: 30
+        run: just test-brokers
 
   docs:
     name: Build site
@@ -571,7 +525,6 @@ jobs:
       - lint
       - rust
       - broker-integration
-      - plugin-integration
       - docs
       - codeql
     if: >-
