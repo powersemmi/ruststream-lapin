@@ -34,6 +34,13 @@ With [automatic recovery](../broker/connection.md#automatic-recovery) enabled, a
 Unsettled deliveries may be redelivered after an outage, so handlers must tolerate duplicates.
 When retries run out, the stream yields a consume error and ends. Recovery is disabled by default.
 
+A queue that other clients publish to can hold a message with an AMQP property, such as `correlation-id`, that is not valid UTF-8.
+The client library cannot read such a delivery and the whole connection ends: the stream reports the error and ends, and acks and publishes on that connection fail.
+The message returns to its queue with every other unsettled delivery, and the next connection that receives it ends the same way, which on a classic queue has no end.
+A [quorum queue](./rabbit-quorum-queue.md) with a delivery limit and a dead-letter route stops this: the server moves the message to the dead-letter queue once its deliveries are spent, and the next connection goes on with the messages behind it.
+Every lost connection also spends a delivery of the messages that were unsettled on it, so good messages can go to the dead-letter queue with the unreadable one.
+Read that queue with another client: a subscription of this crate on it ends the same way.
+
 ## Example
 
 An order with items is acknowledged; an empty order is dropped.

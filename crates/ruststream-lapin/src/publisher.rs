@@ -112,7 +112,8 @@ pub(crate) async fn do_publish(
 /// The `content-type`, `correlation-id`, `reply-to` and `message-id` headers ride in the AMQP
 /// properties of those names, which are strings. A value that is not UTF-8, holds a NUL byte or
 /// is over 255 bytes fails the publish with [`AmqpError::InvalidOptions`] naming the header, on
-/// this publisher as on every other of the crate.
+/// this publisher as on every other of the crate. A transaction of a [`ConfirmsPublisher`] buffers
+/// the message as it is, and its commit fails instead.
 #[derive(Debug, Clone)]
 pub struct LapinPublisher {
     link: Link,

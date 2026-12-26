@@ -22,6 +22,7 @@ A delivery also reports two properties under headers of their own: the priority 
 A header never sets a delivery property: priority, expiration and delivery mode are [properties](./properties/index.md) of the policy and the publish builder.
 An AMQP property is a short string: text of at most 255 bytes with no NUL byte.
 An identity header that does not fit one, a binary value included, fails the publish with [`AmqpError::InvalidOptions`](api:ruststream_lapin::AmqpError::InvalidOptions), which names the header.
+A [`ConfirmsPublish`](../transactions/confirms-publish.md) transaction buffers the message as it is, and its commit fails instead.
 Another client can put a binary value into the header table under one of the four names; a delayed retry of that delivery keeps it in the table, byte for byte.
 
 ## Example

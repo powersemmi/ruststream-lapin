@@ -32,6 +32,18 @@ use crate::recovery::RecoveringConsumer;
 /// [`prefetch`](crate::LapinBroker::prefetch) unacknowledged deliveries are in flight, so
 /// consuming slower slows the producer side down instead of buffering without bound.
 ///
+/// A delivery with an AMQP property that is not valid UTF-8, which a foreign publisher can write,
+/// cannot be read by the client library, and the whole connection ends: the stream reports the
+/// error and ends, and acks and publishes on that connection fail. The message returns to its
+/// queue with every other unsettled delivery, and the next connection that receives it ends the
+/// same way, which on a classic queue has no end. A
+/// [`RabbitQuorumQueue`](crate::RabbitQuorumQueue) with a delivery limit and a dead-letter route
+/// stops this: the server moves the message to the dead-letter queue once its deliveries are
+/// spent, and the next connection goes on with the messages behind it. Every lost connection also
+/// spends a delivery of the messages that were unsettled on it, so good messages can go to the
+/// dead-letter queue with the unreadable one. Read that queue with another client: a subscription
+/// of this crate on it ends the same way.
+///
 /// It is a [`BatchSubscriber`] as well as a [`Subscriber`]: AMQP has no wire batch, so a batch
 /// handler's size is honoured by collecting the deliveries here (see the
 /// [impl](#impl-BatchSubscriber-for-LapinSubscriber)).
