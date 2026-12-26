@@ -28,6 +28,9 @@ struct Shipment {
     expedited: bool,
 }
 
+/// How long an order waits before the next try when RabbitMQ did not take it.
+const BACKOFF: Duration = Duration::from_secs(30);
+
 /// Publishes one shipment per parcel in one transaction, or `false` and none of them when a parcel
 /// has no description.
 async fn ship_all(
@@ -36,6 +39,7 @@ async fn ship_all(
 ) -> Result<bool, Box<dyn Error + Send + Sync>> {
     let scope = shipments.begin().await?;
     for parcel in &order.parcels {
+        // The order's own fault: another try finds the same parcel.
         if parcel.is_empty() {
             scope.abort().await?;
             return Ok(false);
@@ -56,7 +60,8 @@ async fn ship_all(
     Ok(true)
 }
 
-#[subscriber("orders")]
+/// A delayed order waits in the queue's waiting queue, `orders.retry`.
+#[subscriber(RabbitQueue::new("orders").delay(Delay::dlx_ttl()))]
 async fn pack_order(
     order: &Order,
     Out(shipments): Out<impl TransactionalPublisher>,
@@ -69,7 +74,7 @@ async fn pack_order(
         }
         Err(err) => {
             tracing::warn!(order.id, %err, "order not shipped");
-            HandlerOutcome::retry()
+            HandlerOutcome::retry_after(BACKOFF)
         }
     }
 }
@@ -137,8 +142,9 @@ mod tests {
 
     use ruststream::testing::TestApp;
     use ruststream_lapin::prelude::*;
+    use tokio::time;
 
-    use super::{Order, Pickups, Shipment, app};
+    use super::{BACKOFF, Order, Pickups, Shipment, app, pack_order};
 
     fn order(id: u64, parcels: &[&str], expedited: bool) -> Order {
         Order {
@@ -190,6 +196,37 @@ mod tests {
         tb.broker::<LapinBroker>()
             .published::<Shipment>("shipments")
             .assert_not_called();
+        tb.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_order_rabbitmq_does_not_take_comes_back() -> Result<(), Box<dyn Error>> {
+        // AMQP cannot carry this exchange name, so the commit fails.
+        let broker = LapinBroker::new("amqp://localhost:5672").declare_topology(true);
+        let app = RustStream::new(AppInfo::new("orders", "0.1.0")).with_broker(broker, |b| {
+            b.include(pack_order).out(
+                DefaultSlot,
+                TransactionalPublish::default().exchange("x".repeat(256)),
+            )
+        });
+        let tb = TestApp::start(app).await?;
+        time::pause();
+
+        tb.broker::<LapinBroker>()
+            .message(&order(5, &["kettle"], false))
+            .to("orders")
+            .publish()
+            .await?;
+        tb.broker::<LapinBroker>()
+            .subscriber("orders")
+            .assert_called_once()
+            .settled(HandlerOutcome::retry_after(BACKOFF));
+
+        tb.advance(BACKOFF).await?;
+        tb.broker::<LapinBroker>()
+            .subscriber("orders")
+            .assert_called(2);
         tb.shutdown().await?;
         Ok(())
     }

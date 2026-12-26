@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 // --8<-- [start:quorum]
 use ruststream_lapin::prelude::*;
 
-/// A reservation waits for stock; the queue gives up on one after its delivery limit.
+/// A reservation out of stock is retried at once, and dropped after the queue's delivery limit
+/// unless a dead-letter route is named.
 #[subscriber(RabbitQuorumQueue::new("reservations"))]
 async fn reserve(reservation: &Reservation) -> HandlerOutcome {
     if !reservation.in_stock {

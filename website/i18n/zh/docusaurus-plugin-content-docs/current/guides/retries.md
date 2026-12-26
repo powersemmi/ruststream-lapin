@@ -98,6 +98,7 @@ RabbitMQ 把每次拒绝都算作这条消息用掉的一次投递。
 在 `payouts` 上，挂载点上同样的两个步骤变成队列的 `x-delivery-limit` 及其死信路线。
 于是服务器在一笔打款第五次投递之后把它转入 `payouts.dead`，无论服务是否在运行都是如此，服务本身不发布任何东西。
 重试仍然是一个普通的带 requeue 的 `basic.reject`。
+限流则不同：处理方繁忙时回复 `retry_after`，延迟副本让队列重新开始计数，所以 `Busy` 没有次数上限。
 
 这些参数只有在服务声明队列时才会写到队列上，所以这需要 [`declare_topology(true)`](../components/broker/declare-topology.md)。
 在不做任何声明的 Broker 上，服务拒绝启动：在别处声明的队列带着其所有者的参数，上限将无处生效。

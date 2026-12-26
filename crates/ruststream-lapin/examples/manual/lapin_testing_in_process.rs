@@ -7,6 +7,7 @@
 //! cargo test --example manual_lapin_testing_in_process --features testing
 //! ```
 
+use std::any::type_name;
 use std::future::ready;
 use std::process::ExitCode;
 
@@ -55,6 +56,14 @@ impl OutSlot for Receipts {
     const NAME: &'static str = "Receipts";
     // `Receipt` fixes its destination, so no transform on this slot may name one.
     type Destination = Reads;
+
+    // What `#[publishes(Receipt)]` declares: the document reports the slot's channel and send.
+    fn outgoing() -> Vec<OutgoingMessageMetadata> {
+        vec![OutgoingMessageMetadata::new(
+            Receipt::DESTINATION,
+            type_name::<Receipt>(),
+        )]
+    }
 }
 
 impl PublishedThrough<Receipts> for Receipt {}

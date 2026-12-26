@@ -11,6 +11,8 @@ use tokio::time::interval;
 
 use serde::{Deserialize, Serialize};
 
+use ruststream::runtime::PublishError;
+use ruststream_lapin::AmqpError;
 use ruststream_lapin::LapinPublisher;
 use ruststream_lapin::prelude::*;
 
@@ -21,8 +23,8 @@ async fn place(order: &Order) -> HandlerOutcome {
 }
 
 // --8<-- [start:app]
-/// Announces the service every 30 seconds until a publish fails; after shutdown that failure is
-/// `AmqpError::Closed`.
+/// Announces the service every 30 seconds until a publish reports `AmqpError::Closed`, which is
+/// what a publisher kept past shutdown answers. A beat that fails otherwise is skipped.
 async fn heartbeat(publisher: LapinPublisher) {
     let mut ticks = interval(Duration::from_secs(30));
     loop {
@@ -30,9 +32,16 @@ async fn heartbeat(publisher: LapinPublisher) {
         let beat = Heartbeat {
             service: "orders".to_owned(),
         };
-        if let Err(err) = publisher.message(&beat).publish().await {
-            tracing::info!(error = %err, "heartbeat stopped");
-            return;
+        match publisher.message(&beat).publish().await {
+            Ok(()) => {}
+            Err(PublishError::Publish {
+                source: AmqpError::Closed { .. },
+                ..
+            }) => {
+                tracing::info!("heartbeat stopped");
+                return;
+            }
+            Err(err) => tracing::warn!(error = %err, "heartbeat not sent"),
         }
     }
 }
@@ -68,13 +77,15 @@ struct Heartbeat {
 #[cfg(test)]
 mod tests {
     use std::error::Error;
+    use std::time::Duration;
 
     use ruststream::runtime::PublishError;
     use ruststream::testing::TestApp;
     use ruststream_lapin::AmqpError;
     use ruststream_lapin::prelude::*;
+    use tokio::time::timeout;
 
-    use super::{Heartbeat, app};
+    use super::{Heartbeat, app, heartbeat};
 
     #[tokio::test]
     async fn a_publisher_kept_past_shutdown_reports_closed() -> Result<(), Box<dyn Error>> {
@@ -106,6 +117,32 @@ mod tests {
             ),
             "{late:?}"
         );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_closed_connection_ends_the_heartbeat() -> Result<(), Box<dyn Error>> {
+        let mut kept = None;
+        let tb = TestApp::with_state(app(), |brokers| {
+            // An exchange name is a short string, so the client refuses every beat sent to
+            // this one.
+            kept = Some(
+                brokers
+                    .broker::<LapinBroker>()
+                    .publisher(Publish::default().exchange("x".repeat(256))),
+            );
+        })
+        .await?;
+        let beats = tokio::spawn(heartbeat(kept.ok_or("the state builder ran")?));
+
+        // Three beats' worth of time, one tick at a time.
+        for _ in 0..3 {
+            tb.advance(Duration::from_secs(30)).await?;
+        }
+        assert!(!beats.is_finished(), "a failed beat ended the heartbeat");
+
+        tb.shutdown().await?;
+        timeout(Duration::from_secs(60), beats).await??;
         Ok(())
     }
 }
