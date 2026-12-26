@@ -20,7 +20,7 @@ import TabItem from '@theme/TabItem';
 | [`ServerTxPublish`](../components/transactions/server-tx-publish.md) | `ServerTxPublish` | 信道事务提交时 |
 
 示例是一个订单服务。
-它把一个订单拆成每个包裹一次发货，要么全部发出，要么一个也不发，并为每次发货预约快递员，加急的排在其他发货前面。
+它把一个订单拆成每个包裹一次发货，在一个事务中发布，并为每次发货预约快递员，加急的排在其他发货前面。
 
 ## 带确认的事务 {/* #confirmed-transactions */}
 
@@ -42,8 +42,10 @@ import TabItem from '@theme/TabItem';
 `pack_order` 把它的槽位约束为 `Out<impl TransactionalPublisher>`，所以它只能挂载在支持事务的策略上。
 `begin` 打开一个作用域，在其中发布的每次发货都先在服务里等待。
 `commit` 发布它们，并在 RabbitMQ 确认了每一条之后完成。
-没有描述的包裹会中止这个作用域，该订单的任何发货都不会发出。
-提交失败时返回错误，订单可以再次投递、再次打包。
+没有描述的包裹是订单本身的问题：处理器中止作用域，该订单的任何发货都不会发出，订单被丢弃。
+`begin`、发布或提交的失败可能是暂时的，所以订单会延迟后重试。这段延迟由队列 `RabbitQueue::new("orders").delay(Delay::dlx_ttl())` 在代理上等待。
+发布失败时先中止作用域，因为未结束的事务会让下一次 `begin` 被拒绝。
+提交在中途失败时，已经发出的发货仍然是已发布的，下一次尝试会再发一遍，因此 `shipments` 的读者要能处理重复消息。
 
 RabbitMQ 在承担起一条消息的责任时确认它：对持久队列上的持久化消息，是写入磁盘之后；对仲裁队列，是多数副本接受之后。
 RabbitMQ 的[确认指南](https://www.rabbitmq.com/docs/confirms)说明了每条消息在什么时候被确认。
@@ -55,9 +57,10 @@ RabbitMQ 的[确认指南](https://www.rabbitmq.com/docs/confirms)说明了每�
 ## 信道事务 {/* #channel-transactions */}
 
 [`ServerTxPublish`](../components/transactions/server-tx-publish.md) 通过 `Publish::default().server_tx()` 获得，它改用 AMQP 信道事务。
-一个事务中的消息在 `commit` 时一起变得可见，`commit` 是一次与服务器的同步往返。
+一个事务中的消息在服务器上等待，直到 `commit`，而 `commit` 是一次同步往返。
 发布者确认更快，能覆盖大多数情况。
-当消费者绝不能看到一组消息的一半时，例如一笔转账的两边，就用信道事务。
+当一组消息应由服务器保留到提交时，例如一笔转账的两边，就用信道事务。
+RabbitMQ 不保证提交的原子性：中途失败的提交可能已经发布了其中一部分消息。
 
 约束为 `Out<impl TransactionalPublisher>` 的处理器无需改动就能挂载在任一策略上。
 用 `owned_transaction` 打开的 [`ConfirmsTransaction`](../components/transactions/confirms-transaction.md) 拥有自己的缓冲区，而不是借用发布者：可以同时打开多个，各自独立提交。
@@ -118,7 +121,7 @@ AMQP 为每条消息提供三个专属属性：[优先级](../components/publish
 
 ## 测试 {/* #testing */}
 
-示例文件中的测试检查：一个订单会发出每个包裹，一个有问题的包裹会让整单一个也不发出，以及每次取件带有哪些属性（用 `tb.out::<Pickups>()` 读取）。
+示例文件中的测试检查：一个订单会发出每个包裹，一个有问题的包裹会让整单一个也不发出，RabbitMQ 没有接收的订单会重新投递，以及每次取件带有哪些属性（用 `tb.out::<Pickups>()` 读取）。
 进程内 RabbitMQ 把事务缓存到提交为止，并像服务器那样为每条消息组帧。
-确认的含义和信道事务的原子性由服务器实现，所以要用[真实服务器上的测试](../components/testing/live.md)来检查。
+确认的含义，以及失败的信道事务留下哪些已发布的消息，都由服务器决定，所以要用[真实服务器上的测试](../components/testing/live.md)来检查。
 [测试 RabbitMQ 服务](testing.md)讲解了测试套件。

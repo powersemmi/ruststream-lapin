@@ -55,7 +55,8 @@ plugins-up:
 plugins-down:
     docker compose -f docker-compose.test.yml --profile plugins down -v
 
-# Run the plugin feature tests against the plugin-enabled broker.
+# The plugin suite alone (tests/plugins_lapin.rs) against the plugin-enabled broker. The plugin
+# examples and the delayed-exchange refusal in delay_live_lapin run with `just test-brokers`.
 test-plugins: plugins-up
     #!/usr/bin/env bash
     set -euo pipefail

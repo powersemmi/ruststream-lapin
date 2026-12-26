@@ -81,6 +81,18 @@ impl<T: Holds> ChannelCell<T> {
         self.held.load().as_deref().cloned()
     }
 
+    /// Takes the channel out, so that the next [`get`](Self::get) opens a fresh one unless it is
+    /// [`restore`](Self::restore)d first. Dropping what is returned closes the channel once
+    /// nothing else holds it.
+    pub(crate) fn take(&self) -> Option<Arc<T>> {
+        self.held.swap(None)
+    }
+
+    /// Puts a taken channel back, unless another one has been opened meanwhile.
+    pub(crate) fn restore(&self, channel: Arc<T>) {
+        self.held.compare_and_swap(&None::<Arc<T>>, Some(channel));
+    }
+
     /// The held value, opening one with `open` when there is none or the broker closed the one
     /// there was.
     ///

@@ -46,8 +46,8 @@ message to the publisher.
 
 A channel transaction stages publishes on the server. After `tx.select`, publishes wait until
 `tx.commit`; `commit-ok` says every one of them is visible, and `tx.rollback` discards them. Each
-commit is a round trip that waits for the server. RabbitMQ does not promise atomicity when a node
-fails during the commit.
+commit is a round trip that waits for the server. RabbitMQ does [not promise atomicity](https://www.rabbitmq.com/docs/semantics),
+not even within one queue: a node failing during the commit, for example, can leave a part visible.
 
 ## In this crate
 
@@ -67,7 +67,8 @@ Messages are persistent unless the policy says otherwise.
 A channel error closes the channel and leaves the connection up. A fire-and-forget publish to an
 exchange that does not exist is enough, and the publisher does not see the server's answer. The
 next publish opens a new channel. A transaction channel that dies with a transaction open is the
-exception: the transaction lived on it, so the commit fails instead of reporting success.
+exception: the transaction lived on it, so the commit fails instead of reporting success, and the
+next begin opens a new channel.
 
 The transaction of [`ConfirmsPublish`](api:ruststream_lapin::ConfirmsPublish) is a buffer in the
 service. The commit publishes the buffered messages in order and waits for every confirm. It is

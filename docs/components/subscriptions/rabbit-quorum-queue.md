@@ -27,7 +27,8 @@ A quorum queue refuses some classic arguments: a declaration with `x-max-priorit
 
 ## Example
 
-A reservation waits for stock; one that never fits ends after the queue's default delivery limit.
+A reservation out of stock is retried at once.
+After the queue's default delivery limit it is dropped, unless a dead-letter route is named.
 
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">

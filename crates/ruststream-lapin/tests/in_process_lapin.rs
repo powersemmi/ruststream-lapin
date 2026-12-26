@@ -10,6 +10,8 @@
 #![cfg(feature = "testing")]
 
 use std::convert::Infallible;
+use std::iter::once;
+use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -149,6 +151,80 @@ async fn a_header_the_frame_cannot_carry_is_refused() {
         matches!(err.error(), AmqpError::InvalidOptions(_)),
         "got {err}"
     );
+}
+
+// A property is a string, so a binary value in one of the four headers that ride as properties
+// cannot be sent. The publish is refused, and the queue holds only what was published after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_binary_property_header_is_refused_and_nothing_arrives() {
+    let broker = connected().await;
+    let publisher = broker.publisher(LapinPublish::default());
+    let mut subscriber = broker
+        .subscribe(RabbitQueue::new("binary-header"))
+        .await
+        .expect("subscribe");
+    let mut stream = pin!(subscriber.stream());
+    let mut headers = HeaderMap::new();
+    headers.insert("correlation-id", vec![0xff_u8]);
+
+    let err = publisher
+        .publish(
+            OutgoingMessage::new("binary-header", b"refused").with_headers(headers),
+            None,
+        )
+        .await
+        .expect_err("a binary correlation id has no property to ride in");
+    assert!(
+        matches!(err.error(), AmqpError::InvalidOptions(_)),
+        "got {err}"
+    );
+    assert!(err.to_string().contains("correlation-id"), "got {err}");
+
+    publisher
+        .publish(OutgoingMessage::new("binary-header", b"marker"), None)
+        .await
+        .expect("publish");
+    assert_eq!(next_payload(&mut stream).await, b"marker");
+}
+
+// The frame serialiser refuses a NUL byte in any name, so the live publish fails; in process it
+// fails the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_nul_byte_in_a_name_fails_the_publish() {
+    let broker = connected().await;
+    let publisher = broker.publisher(LapinPublish::default());
+    let elsewhere = broker.publisher(LapinPublish::default().exchange("a\0b"));
+    let headers: HeaderMap = once(("x-a\0b", b"v".as_slice())).collect();
+
+    for (what, result) in [
+        (
+            "routing key",
+            publisher
+                .publish(OutgoingMessage::new("a\0b", b"x"), None)
+                .await,
+        ),
+        (
+            "header name",
+            publisher
+                .publish(
+                    OutgoingMessage::new("orders", b"x").with_headers(headers),
+                    None,
+                )
+                .await,
+        ),
+        (
+            "exchange name",
+            elsewhere
+                .publish(OutgoingMessage::new("orders", b"x"), None)
+                .await,
+        ),
+    ] {
+        let err = result.expect_err(what);
+        assert!(
+            matches!(err.error(), AmqpError::Publish(_)),
+            "{what}: got {err}"
+        );
+    }
 }
 
 // A queue with several consumers is a work queue: each delivery goes to exactly one of them, in
@@ -1079,7 +1155,7 @@ async fn batches_are_capped_by_the_size_the_stream_is_opened_with() {
 
     let mut sizes = Vec::new();
     let mut payloads: Vec<Vec<u8>> = Vec::new();
-    let mut stream = std::pin::pin!(subscriber.batches(nonzero!(2)));
+    let mut stream = pin!(subscriber.batches(nonzero!(2)));
     while payloads.len() < 5 {
         let batch = timeout_future(WAIT, batches::next_batch(stream.as_mut()))
             .await
@@ -1405,4 +1481,20 @@ async fn a_transaction_with_an_oversized_body_commits_nothing() {
         Vec::<RawMessage>::new(),
         "a refused commit publishes nothing"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_the_shut_down_broker_refuses_ends_the_transaction() {
+    let broker = connected().await;
+    let publisher = broker.publisher(LapinPublish::default().server_tx());
+    publisher.begin_transaction().await.expect("begin");
+    broker.shutdown().await.expect("shutdown");
+
+    let refused = publisher.commit().await;
+    assert!(
+        matches!(refused, Err(AmqpError::Closed { .. })),
+        "{refused:?}"
+    );
+    let over = publisher.commit().await;
+    assert!(matches!(over, Err(AmqpError::Transaction(_))), "{over:?}");
 }

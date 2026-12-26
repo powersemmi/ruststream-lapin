@@ -40,9 +40,10 @@ fn app(messages: usize) -> Pending {
     common::pending(messages, |b| b.include(confirm))
 }
 
-// The longest run allocated 40191 to 40206 blocks over five runs; the floor adds a tenth of a
-// percent.
-#[library_benchmark(config = common::config(20, 247))]
+// The longest run allocated 60199 to 60211 blocks over five runs; the floor adds a tenth of a
+// percent. Ten of the thirty blocks per reply are lapin's: since 4.13.0 it serialises the method
+// and the header of a publish once to check them and again to send them.
+#[library_benchmark(config = common::config(30, 271))]
 #[bench::first(app(1))]
 #[bench::base(app(MESSAGES))]
 #[bench::twice(app(2 * MESSAGES))]

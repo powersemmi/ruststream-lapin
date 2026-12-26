@@ -1,5 +1,8 @@
-//! A handler that publishes all-or-nothing: it opens a transaction scope on its slot, publishes
-//! one shipment per item and commits, or aborts and publishes none.
+//! A handler that publishes a group through a transaction scope on its slot: one shipment per
+//! item, then a commit. Nothing leaves before the commit, and an abort sends nothing. A commit
+//! that fails half way leaves the messages already sent published, and the redelivered order sends
+//! them again. The server transaction (`server_tx()`) keeps the group on the broker until the
+//! commit; its consumers expect duplicates after a failed commit too.
 //!
 //! ```text
 //! cargo test --example lapin_transactions_scope --features testing
@@ -44,6 +47,8 @@ async fn ship(order: &Order, Out(shipments): Out<impl TransactionalPublisher>) -
             item: item.clone(),
         };
         if scope.message(&shipment).publish().await.is_err() {
+            // The transaction stays open on the publisher until it is settled.
+            let _ = scope.abort().await;
             return HandlerOutcome::retry();
         }
     }
@@ -69,13 +74,18 @@ fn app() -> impl App {
 // --8<-- [end:app]
 
 #[cfg(test)]
+#[path = "../tests/refuse/mod.rs"]
+mod refuse;
+
+#[cfg(test)]
 mod tests {
     use std::error::Error;
 
     use ruststream::testing::TestApp;
     use ruststream_lapin::prelude::*;
 
-    use super::{Order, Shipment, app};
+    use super::refuse::Refuse;
+    use super::{Order, Shipment, app, ship};
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_committed_order_ships_every_item() -> Result<(), Box<dyn Error>> {
@@ -113,6 +123,35 @@ mod tests {
         tb.broker::<LapinBroker>()
             .published::<Shipment>("shipments")
             .assert_not_called();
+        tb.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_shipment_aborts_and_the_redelivery_ships() -> Result<(), Box<dyn Error>> {
+        let app = RustStream::new(AppInfo::new("orders", "0.1.0")).with_broker(
+            LapinBroker::new("amqp://localhost:5672"),
+            |b| {
+                b.include(ship)
+                    .out(DefaultSlot, TransactionalPublish::default())
+                    .codec(Refuse::publish_number(2))
+            },
+        );
+        let tb = TestApp::start(app).await?;
+        let order = Order {
+            id: 9,
+            items: vec!["tea".into(), "cups".into()],
+        };
+        tb.broker::<LapinBroker>().message(&order).publish().await?;
+        tb.settle().await?;
+
+        tb.broker::<LapinBroker>()
+            .subscriber("orders")
+            .assert_called(2)
+            .settled(HandlerOutcome::ack());
+        tb.broker::<LapinBroker>()
+            .published::<Shipment>("shipments")
+            .assert_called(2);
         tb.shutdown().await?;
         Ok(())
     }

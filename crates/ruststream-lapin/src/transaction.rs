@@ -65,9 +65,15 @@ use crate::publisher::{Buffered, ConfirmsPublisher};
 ///     let id = order.id;
 ///     if shipment.message(&Shipment { id }).publish().await.is_err()
 ///         || audit.message(&Audited { id }).publish().await.is_err()
-///         || shipment.commit().await.is_err()
-///         || audit.commit().await.is_err()
 ///     {
+///         let _ = (shipment.abort().await, audit.abort().await);
+///         return HandlerOutcome::retry();
+///     }
+///     if shipment.commit().await.is_err() {
+///         let _ = audit.abort().await;
+///         return HandlerOutcome::retry();
+///     }
+///     if audit.commit().await.is_err() {
 ///         return HandlerOutcome::retry();
 ///     }
 ///     HandlerOutcome::ack()
@@ -144,8 +150,7 @@ impl Transaction for ConfirmsTransaction {
     /// when a message fails to publish or the broker returns a negative confirm. A failed commit
     /// has still consumed the transaction and its buffer is lost: redelivery of the inputs, not
     /// resubmission of the buffer, is the recovery path. Messages already flushed stay
-    /// published - publisher confirms give durability per message, not atomicity across them
-    /// (use [`ServerTxPublish`](crate::ServerTxPublish) for that).
+    /// published - publisher confirms give durability per message, not atomicity across them.
     ///
     /// # Cancel safety
     ///

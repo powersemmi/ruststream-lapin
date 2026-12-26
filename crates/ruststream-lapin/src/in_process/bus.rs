@@ -450,7 +450,19 @@ impl Bus {
         self.ensure_live(routing_key)?;
         convert::short(exchange, "exchange name")?;
         convert::short(routing_key, "routing key")?;
-        convert::properties_for_publish(headers, options)
+        let properties = convert::properties_for_publish(headers, options)?;
+        // A live publish leaves these to the frame serialiser, which refuses a NUL in any name.
+        let names = [("exchange name", exchange), ("routing key", routing_key)];
+        for (what, name) in names
+            .into_iter()
+            .chain(headers.iter().map(|(name, _)| ("header name", name)))
+        {
+            if name.contains('\0') {
+                let refused = format!("{what} {name:?} holds a NUL byte");
+                return Err(AmqpError::Publish(refused.into()));
+            }
+        }
+        Ok(properties)
     }
 
     /// Routes `delivery` through `exchange` under `routing_key` without logging it: how a queue

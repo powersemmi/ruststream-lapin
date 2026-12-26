@@ -16,7 +16,7 @@ The body is the one an in-process test runs; only the start call differs.
 A publish, `settle` and `advance` wait on the real clock until every subscription has handled what was published to it.
 The wait lasts ten seconds at most, and [`start_live_within`](api:ruststream::testing::TestApp::start_live_within) sets another bound.
 
-The live mode is for what the in-process transport leaves to the server: the [prefetch](../subscriptions/prefetch.md) window, publisher confirms, the atomicity of a server transaction, a plugin exchange's routing, and a topology the service finds without declaring it.
+The live mode is for what the in-process transport leaves to the server: the [prefetch](../subscriptions/prefetch.md) window, publisher confirms, what a failed server transaction leaves published, a plugin exchange's routing, and a topology the service finds without declaring it.
 A live test keeps one subscription per queue.
 The server picks which consumer of a queue takes a message, so a test with two subscriptions of one queue stops at the first publish and names the queue.
 

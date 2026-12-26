@@ -34,27 +34,36 @@ struct Shipment {
     expedited: bool,
 }
 
-/// Publishes one shipment per parcel: every one of them, or none.
+/// How long an order waits before the next try when RabbitMQ did not take it.
+const BACKOFF: Duration = Duration::from_secs(30);
+
+/// Publishes one shipment per parcel in one transaction, or `false` and none of them when a parcel
+/// has no description.
 async fn ship_all(
     shipments: &impl TransactionalPublisher,
     order: &Order,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
+) -> Result<bool, Box<dyn Error + Send + Sync>> {
     let scope = shipments.begin().await?;
     for parcel in &order.parcels {
+        // The order's own fault: another try finds the same parcel.
         if parcel.is_empty() {
             scope.abort().await?;
-            return Err("a parcel without a description".into());
+            return Ok(false);
         }
         let shipment = Shipment {
             order_id: order.id,
             parcel: parcel.clone(),
             expedited: order.expedited,
         };
-        scope.message(&shipment).publish().await?;
+        if let Err(err) = scope.message(&shipment).publish().await {
+            // The transaction stays open on the publisher until it is settled.
+            let _ = scope.abort().await;
+            return Err(err.into());
+        }
     }
     // Resolves once RabbitMQ confirmed every shipment of the order.
     scope.commit().await?;
-    Ok(())
+    Ok(true)
 }
 
 struct PackOrder;
@@ -69,10 +78,17 @@ where
         outs: &Outs<(Shipments,)>,
         _ctx: &mut Context<'_>,
     ) -> Result<(), HandlerOutcome> {
-        ship_all(outs.get(DefaultSlot), order).await.map_err(|err| {
-            tracing::warn!(order.id, %err, "order not shipped");
-            HandlerOutcome::drop()
-        })
+        match ship_all(outs.get(DefaultSlot), order).await {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                tracing::warn!(order.id, "a parcel without a description, nothing shipped");
+                Err(HandlerOutcome::drop())
+            }
+            Err(err) => {
+                tracing::warn!(order.id, %err, "order not shipped");
+                Err(HandlerOutcome::retry_after(BACKOFF))
+            }
+        }
     }
 }
 // --8<-- [end:confirms]
@@ -129,11 +145,17 @@ fn app() -> impl App {
     let broker = LapinBroker::new("amqp://localhost:5672").declare_topology(true);
     RustStream::new(AppInfo::new("orders", "0.1.0")).with_broker(broker, |b| {
         // Confirms: a publish resolves once RabbitMQ has taken the message.
-        b.include(subscriber("orders", PackOrder).build())
-            .out(DefaultSlot, TransactionalPublish::default())
-            // Every pickup leaves at priority 3 unless the handler says otherwise.
-            .include(subscriber(RabbitQueue::new("shipments"), BookCourier).build())
-            .out(Pickups, Publish::default().priority(3))
+        b.include(
+            subscriber(
+                RabbitQueue::new("orders").delay(Delay::dlx_ttl()),
+                PackOrder,
+            )
+            .build(),
+        )
+        .out(DefaultSlot, TransactionalPublish::default())
+        // Every pickup leaves at priority 3 unless the handler says otherwise.
+        .include(subscriber(RabbitQueue::new("shipments"), BookCourier).build())
+        .out(Pickups, Publish::default().priority(3))
     })
 }
 
@@ -149,8 +171,9 @@ mod tests {
 
     use ruststream::testing::TestApp;
     use ruststream_lapin::prelude::*;
+    use tokio::time;
 
-    use super::{Order, Pickups, Shipment, app};
+    use super::{BACKOFF, Order, PackOrder, Pickups, Shipment, app};
 
     fn order(id: u64, parcels: &[&str], expedited: bool) -> Order {
         Order {
@@ -202,6 +225,44 @@ mod tests {
         tb.broker::<LapinBroker>()
             .published::<Shipment>("shipments")
             .assert_not_called();
+        tb.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_order_rabbitmq_does_not_take_comes_back() -> Result<(), Box<dyn Error>> {
+        // AMQP cannot carry this exchange name, so the commit fails.
+        let broker = LapinBroker::new("amqp://localhost:5672").declare_topology(true);
+        let app = RustStream::new(AppInfo::new("orders", "0.1.0")).with_broker(broker, |b| {
+            b.include(
+                subscriber(
+                    RabbitQueue::new("orders").delay(Delay::dlx_ttl()),
+                    PackOrder,
+                )
+                .build(),
+            )
+            .out(
+                DefaultSlot,
+                TransactionalPublish::default().exchange("x".repeat(256)),
+            )
+        });
+        let tb = TestApp::start(app).await?;
+        time::pause();
+
+        tb.broker::<LapinBroker>()
+            .message(&order(5, &["kettle"], false))
+            .to("orders")
+            .publish()
+            .await?;
+        tb.broker::<LapinBroker>()
+            .subscriber("orders")
+            .assert_called_once()
+            .settled(HandlerOutcome::retry_after(BACKOFF));
+
+        tb.advance(BACKOFF).await?;
+        tb.broker::<LapinBroker>()
+            .subscriber("orders")
+            .assert_called(2);
         tb.shutdown().await?;
         Ok(())
     }
