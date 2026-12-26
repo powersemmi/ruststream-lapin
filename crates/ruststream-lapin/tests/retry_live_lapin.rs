@@ -416,10 +416,20 @@ async fn a_spent_delivery_leaves_for_the_dead_letter_queue() {
         .subscribe(RabbitQueue::new(&dead))
         .await
         .expect("the dead-letter queue has to exist before a message is sent there");
-    connected
+    // Declared on a connection of its own, gone before the publish: a consumer still closing would
+    // take the message and hand it back, which spends an attempt. The subscriber outlives the
+    // shutdown so that its channel close does not race it.
+    let declarer = LapinBroker::new(url.clone())
+        .declare_topology(true)
+        .connect()
+        .await
+        .expect("connect");
+    let declaring = declarer
         .subscribe(declared(&queue, &dead))
         .await
         .expect("subscribe declares the queue");
+    declarer.shutdown().await.expect("the declarer goes away");
+    drop(declaring);
 
     publish(&connected, &queue, b"poison").await;
 
