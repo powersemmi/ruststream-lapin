@@ -577,9 +577,11 @@ impl ServerTxPublisher {
 
     /// The channel of the open transaction, or `None` when none is open.
     ///
-    /// A publish never opens a channel for a transaction: one that died is handed back as it is,
-    /// and the flag and the channel are read under one lock, so a transaction that ends
-    /// meanwhile cannot leave a publish staging into a channel a later commit would use.
+    /// A publish never opens a channel for a transaction: one that died is handed back as it is.
+    /// The flag and the channel are read under one lock, so the channel belongs to the transaction
+    /// found open. That holds until the lock is released: a commit or an abort that ends before the
+    /// publish is sent puts the channel back, and the message then waits there for the next
+    /// transaction. This is the interleaving the type's documentation does not support.
     fn staging_channel(&self) -> Result<Option<Channel>, AmqpError> {
         let open = self.state();
         let held = open.then(|| self.channel.held());
