@@ -20,6 +20,7 @@ mod publish_step;
 mod publisher;
 mod queue;
 mod recovery;
+mod replies;
 mod reply;
 mod requester;
 mod subscriber;

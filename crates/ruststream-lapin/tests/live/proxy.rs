@@ -21,6 +21,9 @@ pub(super) type Method = (u16, u16);
 /// The client asks for a channel.
 #[allow(dead_code)] // Recovery suites do not watch the protocol.
 pub(super) const CHANNEL_OPEN: Method = (20, 10);
+/// The client closes a channel.
+#[allow(dead_code)]
+pub(super) const CHANNEL_CLOSE: Method = (20, 40);
 /// The client asks for a commit.
 #[allow(dead_code)]
 pub(super) const TX_COMMIT: Method = (90, 20);

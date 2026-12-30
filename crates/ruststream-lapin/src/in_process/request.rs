@@ -13,7 +13,7 @@ use super::deliveries::Settlement;
 use crate::error::AmqpError;
 use crate::message::LapinMessage;
 use crate::publish_policy::PublishOptions;
-use crate::requester::REPLY_TO;
+use crate::replies::REPLY_TO;
 
 /// The private reply address of one in-flight request.
 ///
