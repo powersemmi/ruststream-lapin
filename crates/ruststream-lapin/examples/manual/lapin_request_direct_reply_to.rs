@@ -3,7 +3,8 @@
 //!
 //! ```text
 //! cargo test --example manual_lapin_request_direct_reply_to --features testing
-//! cargo run --example manual_lapin_request_direct_reply_to -- run
+//! docker compose -f docker-compose.test.yml up -d rabbitmq
+//! cargo run --example manual_lapin_request_direct_reply_to --features testing,ruststream/logging -- run
 //! ```
 
 use std::future::ready;
@@ -47,15 +48,13 @@ impl Handle<CheckStock, Stock> for Check {
 }
 
 fn app() -> impl App {
-    RustStream::new(AppInfo::new("inventory", "0.1.0")).with_broker(
-        LapinBroker::new("amqp://localhost:5672"),
-        |b| {
-            let check = subscriber(RabbitQueue::new("inventory.check"), Check);
-            b.include(check.reply().to("inventory.check.unrouted").build())
-                .out_reply(Publish::default())
-                .transform(DirectReplyTo)
-        },
-    )
+    let broker = LapinBroker::new("amqp://localhost:5672").declare_topology(true);
+    RustStream::new(AppInfo::new("inventory", "0.1.0")).with_broker(broker, |b| {
+        let check = subscriber(RabbitQueue::new("inventory.check"), Check);
+        b.include(check.reply().to("inventory.check.unrouted").build())
+            .out_reply(Publish::default())
+            .transform(ToRequester)
+    })
 }
 // --8<-- [end:responder]
 

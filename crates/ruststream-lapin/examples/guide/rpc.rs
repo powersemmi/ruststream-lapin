@@ -7,22 +7,11 @@
 //! cargo run --example guide_rpc --features testing,ruststream/logging -- run
 //! ```
 
-// `RequestReply` is deprecated in the core and served by this crate.
-#![allow(deprecated)]
-
-use std::error::Error;
 use std::time::Duration;
 
-use ruststream::OutgoingMessage;
-use ruststream::codec::{Codec, JsonCodec};
+use ruststream::runtime::RETRY_COUNT_HEADER;
 use ruststream_lapin::prelude::*;
 use serde::{Deserialize, Serialize};
-
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-struct CheckStock {
-    sku: String,
-    quantity: u32,
-}
 
 // --8<-- [start:responder]
 /// The stock of one SKU. An RPC reply goes where the request asked, so the type names no
@@ -31,6 +20,14 @@ struct CheckStock {
 struct Stock {
     sku: String,
     available: bool,
+}
+
+/// What the orders service asks, and the `Stock` it is answered with.
+#[derive(Debug, PartialEq, Serialize, Deserialize, Outgoing)]
+#[outgoing(name = "inventory.check", response = Stock)]
+struct CheckStock {
+    sku: String,
+    quantity: u32,
 }
 
 #[subscriber("inventory.check", reply("inventory.check.unanswered"))]
@@ -47,7 +44,7 @@ fn inventory() -> Router<LapinBroker, impl RouterDef<LapinBroker>> {
     Router::new()
         .include(check_stock)
         .out_reply(Publish::default())
-        .transform(DirectReplyTo)
+        .transform(ToRequester)
         .build()
 }
 // --8<-- [end:responder]
@@ -57,6 +54,8 @@ fn inventory() -> Router<LapinBroker, impl RouterDef<LapinBroker>> {
 const RPC_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long an order waits before it asks again when the inventory service did not answer.
 const RETRY: Duration = Duration::from_secs(30);
+/// How many times an order waits before it is dead-lettered.
+const MAX_WAITS: u32 = 10;
 
 #[derive(Debug, PartialEq, Serialize, Deserialize, Outgoing)]
 struct Order {
@@ -65,28 +64,24 @@ struct Order {
     quantity: u32,
 }
 
-/// Asks the inventory service and waits for its answer.
-async fn ask_stock(
-    inventory: &impl RequestReply,
-    order: &Order,
-) -> Result<Stock, Box<dyn Error + Send + Sync>> {
-    let request = JsonCodec.encode(&CheckStock {
-        sku: order.sku.clone(),
-        quantity: order.quantity,
-    })?;
-    let reply = inventory
-        .request(
-            OutgoingMessage::new("inventory.check", request.as_ref()),
-            RPC_TIMEOUT,
-        )
-        .await?;
-    Ok(JsonCodec.decode(reply.payload())?)
+/// Whether an order has waited as often as it may.
+fn out_of_waits(headers: &HeaderMap) -> bool {
+    let waits = headers.get_str(RETRY_COUNT_HEADER);
+    waits.and_then(|count| count.parse().ok()).unwrap_or(0) >= MAX_WAITS
 }
 
 /// A delayed order waits in the broker's waiting queue, `orders.retry`.
 #[subscriber(RabbitQueue::new("orders").delay(Delay::dlx_ttl()))]
-async fn place_order(order: &Order, Out(inventory): Out<impl RequestReply>) -> HandlerOutcome {
-    match ask_stock(inventory, order).await {
+async fn place_order(
+    order: &Order,
+    ctx: &mut Context<'_>,
+    Out(inventory): Out<impl Requester>,
+) -> HandlerOutcome {
+    let ask = CheckStock {
+        sku: order.sku.clone(),
+        quantity: order.quantity,
+    };
+    match inventory.message(&ask).request().response().await {
         Ok(stock) if stock.available => {
             tracing::info!(order.id, "order accepted");
             HandlerOutcome::ack()
@@ -96,18 +91,31 @@ async fn place_order(order: &Order, Out(inventory): Out<impl RequestReply>) -> H
             HandlerOutcome::drop()
         }
         Err(err) => {
+            if out_of_waits(ctx.headers()) {
+                tracing::warn!(order.id, %err, "inventory unavailable, order given up");
+                return HandlerOutcome::drop();
+            }
             tracing::warn!(order.id, %err, "inventory unavailable, asking again later");
             HandlerOutcome::retry_after(RETRY)
         }
     }
 }
 
+/// The orders the service gave up on. This subscription also declares the queue: RabbitMQ discards
+/// a message dead-lettered to a queue that does not exist.
+#[subscriber("orders.dead")]
+async fn bury(order: &Order) -> HandlerOutcome {
+    tracing::error!(order.id, "order not placed");
+    HandlerOutcome::ack()
+}
+
 /// The orders service's routes: the requester is a policy, paired with the connection at startup.
 fn orders() -> Router<LapinBroker, impl RouterDef<LapinBroker>> {
     Router::new()
         .include(place_order)
-        .out(DefaultSlot, Request::default())
-        .build()
+        .out(DefaultSlot, Request::default().timeout(RPC_TIMEOUT))
+        .dead_letter("orders.dead")
+        .include(bury)
 }
 
 #[ruststream::app]
@@ -127,7 +135,7 @@ mod tests {
     use ruststream::testing::TestApp;
     use ruststream_lapin::prelude::*;
 
-    use super::{Order, RETRY, app, orders};
+    use super::{MAX_WAITS, Order, RETRY, app, orders};
 
     /// The orders service alone, as it is deployed: nobody answers on `inventory.check`.
     fn orders_alone() -> RustStream {
@@ -198,6 +206,26 @@ mod tests {
             .subscriber("orders")
             .assert_called_once()
             .settled(HandlerOutcome::retry_after(RETRY));
+        tb.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_order_nobody_answers_is_dead_lettered() -> Result<(), Box<dyn Error>> {
+        let tb = TestApp::start(orders_alone()).await?;
+
+        tb.broker::<LapinBroker>()
+            .message(&order(4, 2))
+            .to("orders")
+            .publish()
+            .await?;
+        for _ in 0..MAX_WAITS {
+            tb.advance(RETRY).await?;
+        }
+
+        tb.broker::<LapinBroker>()
+            .subscriber("orders.dead")
+            .assert_called_once();
         tb.shutdown().await?;
         Ok(())
     }

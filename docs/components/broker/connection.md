@@ -48,8 +48,7 @@ Publisher confirms alone do not prove that a route exists. Keep production topol
 or establish that the route is ready before sending application messages.
 This cross-channel recovery ordering is tracked in [Lapin issue #481](https://github.com/amqp-rs/lapin/issues/481).
 
-A failed [publish](../publishing/index.md) is not replayed, outstanding [RPC deadlines](../request/direct-reply-to.md)
-keep running, and [server transactions](../transactions/server-tx-publish.md) require recovery to remain disabled.
+A failed [publish](../publishing/index.md) is not replayed, a [request](../request/index.md) that waits during a reconnect gets no answer and times out, and [server transactions](../transactions/server-tx-publish.md) require recovery to remain disabled.
 
 ## Example
 

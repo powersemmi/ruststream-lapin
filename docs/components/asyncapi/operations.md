@@ -22,7 +22,7 @@ A dead-letter destination's operation has no binding: the queue moves the messag
 The document describes the declaration, so a step that adjusts one message leaves it as it is.
 
 A reply is the `reply` of its receive operation.
-Under [`DirectReplyTo`](../request/direct-reply-to.md) the reply's `address` has the `location` `$message.header#/reply-to`: a client reads the address from the request's `reply-to` header.
+Under [`ToRequester`](../request/direct-reply-to.md) the reply's `address` has the `location` `$message.header#/reply-to`: a client reads the address from the request's `reply-to` header.
 
 ## Example
 

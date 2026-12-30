@@ -18,6 +18,7 @@ A delivery the service received and never settled goes back to its queue when it
 A publisher handed out before the shutdown can outlive it: a task the service spawned keeps it, or a clone of a [requester](../request/index.md) does.
 Every use of such a handle after the shutdown returns `AmqpError::Closed`, which names the routing key, the queue or the exchange the call targeted.
 The connection is marked closed before the handshake starts, so no message slips into a connection that is going away.
+A request still waiting for its response ends at once with the same error.
 A tool that drives the broker by hand receives a [`ClosedLapinBroker`](api:ruststream_lapin::ClosedLapinBroker) from the shutdown; its [`handshake`](api:ruststream_lapin::ClosedLapinBroker::handshake) tells an orderly close from a connection the server had already dropped.
 
 If shutdown starts during a reconnect, it marks the broker closed and wakes waiting consumers without waiting for RabbitMQ to return.

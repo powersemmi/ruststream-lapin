@@ -22,7 +22,7 @@ So a mount site reads the same on every broker.
 [`ServerTxPublish`](../transactions/server-tx-publish.md) keeps its own name: an AMQP server transaction is a guarantee of its own, not a second spelling of `TransactionalPublish`.
 Two broker preludes in one file collide on the uniform names; the prefixed types at the crate root tell them apart.
 
-A handler body bounds its slots with capability traits, such as `Out<impl TransactionalPublisher>`, and names no broker type.
+A handler body bounds its slots with capability traits, such as `Out<impl TransactionalPublisher>` or `Out<impl Requester>`, and names no broker type.
 The one exception is a body that sets an AMQP property for a single message: it bounds its slot `Out<impl Publisher<Options = LapinPublishOptions>, Marker>` and calls the steps of [`LapinPublishSteps`](../publishing/properties/index.md), both from this prelude.
 
 ## Example

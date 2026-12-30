@@ -93,7 +93,7 @@ fn service(broker: LapinBroker) -> RustStream {
         b.include(check)
             .dead_letter("inventory.dead")
             .out_reply(Publish::default().exchange("answers"))
-            .transform(DirectReplyTo)
+            .transform(ToRequester)
             .include(on_event)
             .out(
                 Restocks,
@@ -258,7 +258,7 @@ mod tests {
             operations["send_inventory_check_inventory_dead"]["bindings"].is_null(),
             "{operations}"
         );
-        // `DirectReplyTo` answers at the address each request carries.
+        // `ToRequester` answers at the address each request carries.
         assert_eq!(
             operations["receive_inventory_check"]["reply"]["address"]["location"],
             "$message.header#/reply-to"

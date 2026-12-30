@@ -66,4 +66,4 @@ The protocol rules are RabbitMQ's
 With [connection recovery](../../components/broker/connection.md#automatic-recovery) enabled, Lapin restores the consumer's existing channel, declared exchanges, queues and bindings, and reapplies its prefetch before resuming delivery.
 The stream waits through recoverable disconnects and ends with a consume error if retries run out. With recovery disabled, it follows the plain Lapin consumer's terminal behavior.
 Unsettled deliveries from queues that survive the disconnect can be redelivered. An old acknowledgement can fail after reconnect; the handler must tolerate processing a delivery again.
-Failed publishes are not replayed, and outstanding RPC deadlines keep running.
+Failed publishes are not replayed, and a request that waits during a reconnect gets no answer and times out.

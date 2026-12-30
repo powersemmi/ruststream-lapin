@@ -3,7 +3,8 @@
 //!
 //! ```text
 //! cargo test --example lapin_request_direct_reply_to --features testing
-//! cargo run --example lapin_request_direct_reply_to -- run
+//! docker compose -f docker-compose.test.yml up -d rabbitmq
+//! cargo run --example lapin_request_direct_reply_to --features testing,ruststream/logging -- run
 //! ```
 
 use ruststream_lapin::prelude::*;
@@ -33,14 +34,12 @@ async fn check(ask: &CheckStock) -> Stock {
 
 #[ruststream::app]
 fn app() -> impl App {
-    RustStream::new(AppInfo::new("inventory", "0.1.0")).with_broker(
-        LapinBroker::new("amqp://localhost:5672"),
-        |b| {
-            b.include(check)
-                .out_reply(Publish::default())
-                .transform(DirectReplyTo)
-        },
-    )
+    let broker = LapinBroker::new("amqp://localhost:5672").declare_topology(true);
+    RustStream::new(AppInfo::new("inventory", "0.1.0")).with_broker(broker, |b| {
+        b.include(check)
+            .out_reply(Publish::default())
+            .transform(ToRequester)
+    })
 }
 // --8<-- [end:responder]
 
