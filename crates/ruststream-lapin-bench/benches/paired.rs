@@ -1,3 +1,5 @@
+// The scenario publishes through `Publisher::publish`.
+#![allow(deprecated)]
 // The benchmark is a binary of its own, not library surface: a measured loop panics on a broker
 // fault rather than threading a `Result` through a scenario nobody recovers from.
 #![allow(

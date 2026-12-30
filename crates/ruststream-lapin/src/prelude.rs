@@ -60,6 +60,8 @@ pub use ruststream::prelude::*;
 
 // `Transaction` is here for the value `OwnedTransactions::transaction` hands back: without it,
 // that value cannot be settled from the glob.
+// `RequestReply` is deprecated in the core; a service built on it keeps compiling.
+#[allow(deprecated)]
 pub use ruststream::{OwnedTransactions, RequestReply, Transaction, TransactionalPublisher};
 
 pub use crate::context::keys::{DeliveryTag, Exchange, Redelivered, RoutingKey};

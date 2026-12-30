@@ -1,5 +1,8 @@
 //! The integration suite, one test binary: each file under `tests/` is a module of it.
 
+// The suite publishes and requests through the trait methods.
+#![allow(deprecated)]
+
 mod live;
 #[path = "live/proxy.rs"]
 mod proxy;

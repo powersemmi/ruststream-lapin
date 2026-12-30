@@ -7,6 +7,9 @@
 //! cargo run --example guide_rpc --features testing,ruststream/logging -- run
 //! ```
 
+// `RequestReply` is deprecated in the core and served by this crate.
+#![allow(deprecated)]
+
 use std::error::Error;
 use std::time::Duration;
 

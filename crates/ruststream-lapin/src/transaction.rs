@@ -9,7 +9,9 @@
 use std::fmt;
 use std::future::ready;
 
-use ruststream::{OutgoingFor, OwnedTransactions, PublishOutcome, Take, Transaction};
+use ruststream::{
+    FromFramework, OutgoingFor, OwnedTransactions, PublishOutcome, Take, Transaction,
+};
 use tracing::warn;
 
 use crate::error::AmqpError;
@@ -19,7 +21,7 @@ use crate::publisher::{Buffered, ConfirmsPublisher};
 /// An owned confirm-transaction, opened by
 /// [`transaction`](OwnedTransactions::transaction) on a [`ConfirmsPublisher`].
 ///
-/// A private publish buffer: [`publish`](Transaction::publish) appends to this value rather than
+/// A private publish buffer: [`send`](Transaction::send) appends to this value rather than
 /// to the publisher, [`commit`](Transaction::commit) flushes the whole buffer on the confirm
 /// channel and awaits every acknowledgement, and [`abort`](Transaction::abort) discards it
 /// without touching the broker. Both settle by consuming `self`, so a double commit or a publish
@@ -133,10 +135,11 @@ impl Transaction for ConfirmsTransaction {
     ///
     /// Infallible in practice: buffering is local to this value, and a closed connection or a
     /// rejected frame surfaces at the commit, which is the visibility point.
-    fn publish<'msg>(
+    fn send<'msg>(
         &mut self,
         msg: OutgoingFor<'msg, Take>,
         options: Option<&Self::Options>,
+        _by: FromFramework,
     ) -> impl Future<Output = PublishOutcome<'msg, Self::Error, Take>> {
         self.buffered.push(Buffered::taken(msg, options));
         ready(Ok(()))
