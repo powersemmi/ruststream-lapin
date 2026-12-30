@@ -24,8 +24,8 @@ use lapin::protocol::constants::REPLY_SUCCESS;
 use lapin::{BasicProperties, Channel, ErrorKind};
 use lapin::{Confirmation, PublisherConfirm};
 use ruststream::{
-    HeaderMap, Lend, OutgoingFor, OutgoingMessage, PublishMessageError, PublishOutcome, Publisher,
-    Take, TransactionalPublisher,
+    FromFramework, HeaderMap, Lend, OutgoingFor, OutgoingMessage, PublishMessageError,
+    PublishOutcome, Publisher, Take, TransactionalPublisher,
 };
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -149,20 +149,21 @@ impl Publisher for LapinPublisher {
     /// # Cancel safety
     ///
     /// Not cancel safe: dropping the future may leave the message published or not.
-    async fn publish<'msg>(
+    async fn send<'msg>(
         &self,
         msg: OutgoingMessage<'msg>,
         options: Option<&Self::Options>,
+        _by: FromFramework,
     ) -> PublishOutcome<'msg, Self::Error, Lend> {
         // `basic_publish` only reads the frame, so a refused message goes back whole.
-        self.send(&msg, options)
+        self.write(&msg, options)
             .await
             .map_err(|error| PublishMessageError::with_message(error, msg))
     }
 }
 
 impl LapinPublisher {
-    async fn send(
+    async fn write(
         &self,
         msg: &OutgoingMessage<'_>,
         options: Option<&LapinPublishOptions>,
@@ -200,7 +201,7 @@ impl LapinPublisher {
 
 /// The live publisher that awaits broker confirms for every message.
 ///
-/// Outside a transaction each [`publish`](Publisher::publish) resolves only once the broker
+/// Outside a transaction each [`send`](Publisher::send) resolves only once the broker
 /// confirmed the message. Confirms buffer client-side, so this publisher offers both transaction
 /// kinds:
 ///
@@ -372,10 +373,11 @@ impl Publisher for ConfirmsPublisher {
     /// Not cancel safe outside a transaction: dropping the future may leave the message
     /// published but unconfirmed. Inside a transaction buffering is synchronous and dropping the
     /// future is harmless.
-    async fn publish<'msg>(
+    async fn send<'msg>(
         &self,
         msg: OutgoingMessage<'msg>,
         options: Option<&Self::Options>,
+        _by: FromFramework,
     ) -> PublishOutcome<'msg, Self::Error, Lend> {
         {
             let mut txn = self.txn.lock().expect("transaction buffer mutex poisoned");
@@ -497,7 +499,7 @@ impl TransactionalPublisher for ConfirmsPublisher {
 /// [`commit`](TransactionalPublisher::commit) messages accumulate on the broker inside the
 /// channel transaction and are published at commit;
 /// [`abort`](TransactionalPublisher::abort) rolls them back server-side. Outside a transaction
-/// [`publish`](Publisher::publish) behaves like the fire-and-forget publisher.
+/// [`send`](Publisher::send) behaves like the fire-and-forget publisher.
 ///
 /// `RabbitMQ` does not make a commit
 /// [atomic](https://www.rabbitmq.com/docs/semantics), not even for one queue: a commit that fails
@@ -669,10 +671,11 @@ impl Publisher for ServerTxPublisher {
     ///
     /// Not cancel safe: dropping the future may leave the message queued in the transaction or
     /// not.
-    async fn publish<'msg>(
+    async fn send<'msg>(
         &self,
         msg: OutgoingMessage<'msg>,
         options: Option<&Self::Options>,
+        _by: FromFramework,
     ) -> PublishOutcome<'msg, Self::Error, Lend> {
         if let Err(error) = check_server_tx(self.auto_recover) {
             return Err(PublishMessageError::with_message(error, msg));

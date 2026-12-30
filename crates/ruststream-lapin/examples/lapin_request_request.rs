@@ -6,6 +6,9 @@
 //! cargo run --example lapin_request_request -- run
 //! ```
 
+// `RequestReply` is deprecated in the core and served by this crate.
+#![allow(deprecated)]
+
 use std::error::Error;
 use std::time::Duration;
 

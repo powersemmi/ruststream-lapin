@@ -6,6 +6,9 @@
 //! cargo run --example manual_lapin_request_request -- run
 //! ```
 
+// `RequestReply` is deprecated in the core and served by this crate.
+#![allow(deprecated)]
+
 use std::error::Error;
 use std::future::ready;
 use std::process::ExitCode;

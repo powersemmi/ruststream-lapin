@@ -17,9 +17,12 @@ use lapin::types::ShortString;
 #[cfg(feature = "asyncapi")]
 use ruststream::asyncapi::Bindings;
 use ruststream::{
-    Lend, OutgoingMessage, PairError, PublishMessageError, PublishOutcome, PublishPolicy,
-    Publisher, RequestReply,
+    FromFramework, Lend, OutgoingMessage, PairError, PublishMessageError, PublishOutcome,
+    PublishPolicy, Publisher,
 };
+// Deprecated in the core, and still served.
+#[allow(deprecated)]
+use ruststream::RequestReply;
 use tokio::time::timeout as timeout_future;
 
 use crate::broker::{AmqpConnection, ConnectedLapinBroker, Link};
@@ -247,20 +250,21 @@ impl Publisher for LapinRequester {
     /// # Cancel safety
     ///
     /// Not cancel safe: dropping the future may leave the message published or not.
-    async fn publish<'msg>(
+    async fn send<'msg>(
         &self,
         msg: OutgoingMessage<'msg>,
         options: Option<&Self::Options>,
+        _by: FromFramework,
     ) -> PublishOutcome<'msg, Self::Error, Lend> {
         // `basic_publish` only reads the frame, so a refused message goes back whole.
-        self.send(&msg, options)
+        self.write(&msg, options)
             .await
             .map_err(|error| PublishMessageError::with_message(error, msg))
     }
 }
 
 impl LapinRequester {
-    async fn send(
+    async fn write(
         &self,
         msg: &OutgoingMessage<'_>,
         options: Option<&LapinPublishOptions>,
@@ -299,6 +303,7 @@ impl LapinRequester {
     }
 }
 
+#[allow(deprecated)] // Deprecated in the core, and still served.
 impl RequestReply for LapinRequester {
     type Reply = LapinMessage;
 
@@ -360,6 +365,7 @@ impl RequestReply for LapinRequester {
 }
 
 #[cfg(test)]
+#[allow(deprecated)] // The tests request through `RequestReply`.
 mod tests {
     use std::env;
     use std::iter::repeat_with;
