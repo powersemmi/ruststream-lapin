@@ -22,7 +22,8 @@ ruststream-lapin = { path = "crates/ruststream-lapin" }
 ruststream = { version = "0.8.1", default-features = false, features = ["tokio"] }
 allocation-counter = "0.8.1"
 
-lapin = { version = "4.12.1", default-features = false, features = ["tokio"] }
+# Below 4.13, `wait_for_confirms` never returns once another publish follows the one it waits for.
+lapin = { version = "4.13.0", default-features = false, features = ["tokio"] }
 # The channel a live handle keeps is read on every publish and replaced only when the broker has
 # closed it, so the read side must not synchronise.
 arc-swap = "1.7"

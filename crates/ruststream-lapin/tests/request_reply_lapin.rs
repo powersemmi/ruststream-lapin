@@ -11,16 +11,21 @@
 #![cfg(feature = "testing")]
 
 use std::convert::Infallible;
+use std::error::Error;
 use std::fmt::{Debug, Write};
+use std::iter;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::time::{Instant, timeout};
 
 use ruststream::codec::{Codec, JsonCodec};
-use ruststream::runtime::RequestError;
+use ruststream::runtime::{Outgoing, PublishLayer, PublishNext, PublishPipeline, RequestError};
 use ruststream::testing::{InProcess, TestApp};
-use ruststream::{ConnectedBroker, FromRef, OutgoingMessage, Settle, Subscriber};
+use ruststream::{
+    ConnectedBroker, FromFramework, FromRef, NoResponse, OutgoingMessage, PendingResponse, Settle,
+    Subscriber,
+};
 use ruststream_lapin::prelude::*;
 use ruststream_lapin::{AmqpError, ConnectedLapinBroker, LapinMessage};
 use serde::{Deserialize, Serialize};
@@ -189,6 +194,97 @@ async fn an_unanswered_request_times_out() {
     assert!(
         matches!(asked, Err(AmqpError::RequestTimeout(waited)) if waited == MISS_TIMEOUT),
         "an unanswered request must time out, got: {asked:?}"
+    );
+    broker.shutdown().await.expect("shutdown");
+}
+
+// With `mandatory`, a request no queue takes ends as the server ends it: with the exchange and
+// the key it was published under, through both ways of asking. Sending still succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mandatory_request_that_reaches_no_subscription_ends_at_once() {
+    let broker = LapinBroker::new(URI)
+        .connect_in_process()
+        .await
+        .expect("connect");
+    for exchange in ["", "rpc.topic"] {
+        let requester = broker.requester(LapinRequest::default().exchange(exchange).mandatory());
+        let nowhere = || OutgoingMessage::new("inventory.nowhere", b"{}");
+
+        let asked = timeout(RPC_TIMEOUT, requester.request(nowhere(), RPC_TIMEOUT * 30))
+            .await
+            .expect("no waiting out the time");
+        assert_unroutable(asked, exchange);
+
+        let sent = requester
+            .send_request(nowhere(), None, None, FromFramework::__VALUE)
+            .await
+            .expect("the request is sent");
+        let waited = timeout(RPC_TIMEOUT, sent.wait())
+            .await
+            .expect("no waiting out the time");
+        match waited {
+            Err(NoResponse::Failed(error)) => assert_unroutable::<()>(Err(error), exchange),
+            other => panic!("expected the refusal, got: {other:?}"),
+        }
+
+        // A publish that asks for no answer carries no flag.
+        requester
+            .publish(nowhere(), None)
+            .await
+            .expect("an unrouted publish is taken");
+    }
+    broker.shutdown().await.expect("shutdown");
+}
+
+fn assert_unroutable<T: Debug>(outcome: Result<T, AmqpError>, expected: &str) {
+    let Err(error) = outcome else {
+        panic!("expected the refusal, got: {outcome:?}")
+    };
+    let said = error.to_string();
+    assert!(
+        matches!(
+            &error,
+            AmqpError::Unroutable { exchange, routing_key }
+                if exchange == expected && routing_key == "inventory.nowhere"
+        ),
+        "{error:?}"
+    );
+    let named = if expected.is_empty() {
+        "the default exchange"
+    } else {
+        expected
+    };
+    assert!(
+        said.contains(named) && said.contains("\"inventory.nowhere\""),
+        "{said}"
+    );
+}
+
+// A queue a subscription consumes takes the request, so `mandatory` changes nothing for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mandatory_request_that_is_routed_waits_for_its_reply() {
+    let broker = LapinBroker::new(URI)
+        .connect_in_process()
+        .await
+        .expect("connect");
+    let mut responder = broker
+        .subscribe(RabbitQueue::new("inventory.check"))
+        .await
+        .expect("subscribe");
+    let mut asks = std::pin::pin!(responder.stream());
+    let requester = broker.requester(LapinRequest::default().mandatory());
+
+    let asked = requester.request(OutgoingMessage::new("inventory.check", b"{}"), MISS_TIMEOUT);
+    let (outcome, ()) = tokio::join!(asked, async {
+        let msg = futures::StreamExt::next(&mut asks)
+            .await
+            .expect("open")
+            .expect("ok");
+        msg.ack().await.expect("ack");
+    });
+    assert!(
+        matches!(outcome, Err(AmqpError::RequestTimeout(_))),
+        "a silent responder is a timeout: {outcome:?}"
     );
     broker.shutdown().await.expect("shutdown");
 }
@@ -363,17 +459,17 @@ async fn a_request_waiting_for_its_reply_ends_when_the_broker_shuts_down() {
 
 #[derive(Debug, Serialize, Outgoing)]
 #[outgoing(name = "inventory.asked", response = Stock)]
-struct Ask {
+struct StockAsk {
     sku: String,
 }
 
-fn ask() -> Ask {
-    Ask {
+fn ask() -> StockAsk {
+    StockAsk {
         sku: "widget".to_owned(),
     }
 }
 
-/// A broker in process with a subscription on the name of [`Ask`].
+/// A broker in process with a subscription on the name of [`StockAsk`].
 async fn silent_broker() -> (
     ConnectedLapinBroker,
     impl Subscriber<Message = LapinMessage>,
@@ -565,4 +661,151 @@ async fn a_request_over_request_reply_that_times_out_says_which_one_in_a_warning
         "waited=3s",
     ]);
     broker.shutdown().await.expect("shutdown");
+}
+
+/// Whether the server returned the request: the broker's error is a link of the source chain, so a
+/// body finds it without naming the requester's error type.
+fn unroutable(error: &(dyn Error + 'static)) -> bool {
+    iter::successors(Some(error), |&cause| cause.source()).any(|cause| {
+        matches!(
+            cause.downcast_ref::<AmqpError>(),
+            Some(AmqpError::Unroutable { .. })
+        )
+    })
+}
+
+/// An order that names the queue its stock is asked on.
+#[derive(Debug, Deserialize, Outgoing, Serialize)]
+struct Routed {
+    queue: String,
+    oversized: bool,
+}
+
+#[derive(Debug, Deserialize, Outgoing, Serialize)]
+#[outgoing(response = Stock)]
+struct RoutedAsk {
+    sku: String,
+}
+
+const LATER: Duration = Duration::from_secs(30);
+
+// An unroutable order goes to its dead letter at once; every other failure waits.
+#[subscriber(RabbitQueue::new("routed").delay(Delay::dlx_ttl()))]
+async fn route(order: &Routed, Out(inventory): Out<impl Requester>) -> HandlerOutcome {
+    // Over the server's default `max_message_size`, so the publish is refused.
+    let sku = if order.oversized {
+        "x".repeat(17 << 20)
+    } else {
+        "widget".to_owned()
+    };
+    let asked = inventory
+        .message(&RoutedAsk { sku })
+        .to(order.queue.clone())
+        .request()
+        .response()
+        .await;
+    match asked {
+        Ok(_) => HandlerOutcome::ack(),
+        Err(err) if unroutable(&err) => HandlerOutcome::drop(),
+        Err(_) => HandlerOutcome::retry_after(LATER),
+    }
+}
+
+/// Stands for the foreign service that answers.
+#[subscriber("inventory.answers", reply("inventory.unrouted"))]
+async fn answer(ask: &CheckStock) -> Stock {
+    Stock {
+        available: !ask.sku.is_empty(),
+    }
+}
+
+/// Takes the request and never answers it.
+#[subscriber("inventory.silent")]
+async fn stay_silent(ask: &CheckStock) -> HandlerOutcome {
+    tracing::debug!(ask.sku, "no answer");
+    HandlerOutcome::drop()
+}
+
+/// A layer on the slot's publish path, which carries the broker's error in one of its own.
+#[derive(Clone)]
+struct PassThrough;
+
+impl PublishLayer for PassThrough {
+    async fn on_publish<'a, N: PublishPipeline, P: Publisher>(
+        &'a self,
+        out: &'a mut Outgoing<'_>,
+        next: PublishNext<'a, N, P>,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        next.run(out).await
+    }
+}
+
+/// What each order comes to: the queue asked, whether the ask is oversized, and the settlement.
+fn orders_and_outcomes() -> [(&'static str, bool, HandlerOutcome); 4] {
+    [
+        ("inventory.answers", false, HandlerOutcome::ack()),
+        ("inventory.absent", false, HandlerOutcome::drop()),
+        (
+            "inventory.silent",
+            false,
+            HandlerOutcome::retry_after(LATER),
+        ),
+        (
+            "inventory.answers",
+            true,
+            HandlerOutcome::retry_after(LATER),
+        ),
+    ]
+}
+
+macro_rules! check_the_outcomes {
+    ($app:expr) => {
+        for (queue, oversized, outcome) in orders_and_outcomes() {
+            let tb = TestApp::start($app).await.expect("start");
+            tb.broker::<LapinBroker>()
+                .message(&Routed {
+                    queue: queue.to_owned(),
+                    oversized,
+                })
+                .to("routed")
+                .publish()
+                .await
+                .expect("publish");
+            tb.broker::<LapinBroker>()
+                .subscriber("routed")
+                .assert_called_once()
+                .settled(outcome);
+            tb.shutdown().await.expect("shutdown");
+        }
+    };
+}
+
+macro_rules! routed_app {
+    ($app:expr) => {
+        $app.with_broker(LapinBroker::new(URI).declare_topology(true), |b| {
+            b.include(route)
+                .out(
+                    DefaultSlot,
+                    Request::default().timeout(MISS_TIMEOUT).mandatory(),
+                )
+                .include(answer)
+                .out_reply(Publish::default())
+                .transform(DirectReplyTo)
+                .include(stay_silent)
+        })
+    };
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_handler_tells_an_unroutable_request_from_another_failure() {
+    check_the_outcomes!(routed_app!(RustStream::new(AppInfo::new(
+        "orders", "0.1.0"
+    ))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_handler_tells_an_unroutable_request_apart_behind_a_publish_layer() {
+    check_the_outcomes!(routed_app!(
+        RustStream::new(AppInfo::new("orders", "0.1.0")).publish_layer(PassThrough)
+    ));
 }

@@ -5,6 +5,10 @@
 //! the reply consumer ends, the table closes and every request in it ends with the reason, and a
 //! request that comes to a closed table goes to a channel of its own. The channel lasts as long
 //! as a requester or a waiting request holds it.
+//!
+//! A channel of a `mandatory` requester is in confirm mode as well. The server returns a request
+//! no queue took, lapin hands the return over with a publisher confirm, and a second task reads
+//! every confirm of the channel.
 
 use std::collections::HashMap;
 use std::error::Error as StdError;
@@ -13,10 +17,12 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use futures::StreamExt;
 use futures::future::Either;
-use lapin::options::BasicConsumeOptions;
+use futures::stream::FuturesUnordered;
+use lapin::message::BasicReturnMessage;
+use lapin::options::{BasicConsumeOptions, ConfirmSelectOptions};
 use lapin::types::{FieldTable, ShortString};
-use lapin::{Channel, Consumer};
-use tokio::sync::oneshot;
+use lapin::{Channel, Confirmation, Consumer, PublisherConfirm};
+use tokio::sync::{mpsc, oneshot};
 
 use crate::broker::AmqpConnection;
 use crate::channel::Holds;
@@ -75,6 +81,34 @@ pub(crate) struct ReplyChannel {
     waiting: Mutex<Waiting>,
     /// Dropped with the last holder, which ends the reply task.
     _held: oneshot::Sender<()>,
+    /// Where each publish hands its confirm, on a channel in confirm mode. It ends the task that
+    /// reads them when it is dropped with the channel.
+    confirms: Option<Confirms>,
+}
+
+/// The way to the task that reads confirms. `None` asks it for the ones lapin kept.
+type Confirms = mpsc::UnboundedSender<Option<PublisherConfirm>>;
+
+/// What one publish owes the task that reads confirms: its confirm, on a channel in confirm mode.
+/// Dropped with none handed over, by a publish that failed or was cancelled after its frames were
+/// queued, it asks the task to take what lapin kept of it.
+pub(crate) struct Owed<'a>(Option<&'a Confirms>);
+
+impl Owed<'_> {
+    pub(crate) fn confirm(mut self, confirm: PublisherConfirm) {
+        if let Some(confirms) = self.0.take() {
+            // The task ends only after the channel, which `self` borrows.
+            drop(confirms.send(Some(confirm)));
+        }
+    }
+}
+
+impl Drop for Owed<'_> {
+    fn drop(&mut self) {
+        if let Some(confirms) = self.0 {
+            drop(confirms.send(None));
+        }
+    }
 }
 
 impl Holds for Arc<ReplyChannel> {
@@ -91,12 +125,19 @@ impl ReplyChannel {
     pub(crate) async fn open(
         conn: &Arc<AmqpConnection>,
         target: &str,
+        mandatory: bool,
     ) -> Result<Arc<Self>, AmqpError> {
         let channel = conn
             .live_connection(target)?
             .create_channel()
             .await
             .map_err(AmqpError::request)?;
+        if mandatory {
+            channel
+                .confirm_select(ConfirmSelectOptions::default())
+                .await
+                .map_err(AmqpError::request)?;
+        }
         let consumer = channel
             .basic_consume(
                 ShortString::from(REPLY_TO),
@@ -121,11 +162,20 @@ impl ReplyChannel {
             Either::Left(consumer)
         };
         let (held, released) = oneshot::channel();
+        let (confirms, unread) = mandatory.then(mpsc::unbounded_channel).unzip();
         let replies = Arc::new(Self {
             channel,
             waiting: Mutex::new(Waiting::Open(HashMap::new())),
             _held: held,
+            confirms,
         });
+        if let Some(unread) = unread {
+            conn.runtime().spawn(read_confirms(
+                unread,
+                replies.channel.clone(),
+                Arc::downgrade(&replies),
+            ));
+        }
         // The task survives reconnects and ends on a terminal channel failure or when nothing
         // holds the channel any more. It runs on the
         // runtime the broker connected on: the request that starts it may come from a handler on
@@ -144,6 +194,30 @@ impl ReplyChannel {
 
     pub(crate) fn channel(&self) -> &Channel {
         &self.channel
+    }
+
+    /// To be taken before a publish on this channel, and given its confirm.
+    pub(crate) fn owed(&self) -> Owed<'_> {
+        Owed(self.confirms.as_ref())
+    }
+
+    /// Ends the request the server returned, if it still waits. The return names it by the
+    /// correlation id in its own properties: the confirm that carried it may be another
+    /// publish's.
+    fn refuse(&self, returned: &BasicReturnMessage) {
+        let delivery = &returned.delivery;
+        let number = delivery
+            .properties
+            .correlation_id()
+            .as_ref()
+            .and_then(|id| request_number(id.as_str()));
+        if let Some(sender) = number.and_then(|number| self.take(number)) {
+            // The receiver may have timed out concurrently; nothing to do then.
+            drop(sender.send(Err(AmqpError::Unroutable {
+                exchange: delivery.exchange.as_str().to_owned(),
+                routing_key: delivery.routing_key.as_str().to_owned(),
+            })));
+        }
     }
 
     /// Enters request number `number`, unless the table is closed.
@@ -321,6 +395,44 @@ async fn dispatch_replies(
                     "dropping direct reply-to delivery with no waiter"
                 );
             }
+        }
+    }
+}
+
+/// Reads the confirms of one channel, so none of them piles up in lapin, and refuses the requests
+/// the server returned. Ends with the channel.
+///
+/// The confirms are waited for side by side: one that comes late, or never, holds back only itself.
+async fn read_confirms(
+    mut owed: mpsc::UnboundedReceiver<Option<PublisherConfirm>>,
+    channel: Channel,
+    replies: Weak<ReplyChannel>,
+) {
+    let mut confirms = FuturesUnordered::new();
+    // Apart from the confirms: this future is much the larger one, and only a cancelled publish
+    // asks for it.
+    let mut kept = FuturesUnordered::new();
+    loop {
+        // A failed channel ends its requests through the reply consumer.
+        let (own, kept_by_lapin) = tokio::select! {
+            next = owed.recv() => {
+                match next {
+                    Some(Some(confirm)) => confirms.push(confirm),
+                    Some(None) => kept.push(channel.wait_for_confirms()),
+                    None => return,
+                }
+                continue;
+            }
+            Some(confirmed) = confirms.next() => {
+                (confirmed.ok().and_then(Confirmation::take_message), Vec::new())
+            }
+            Some(returned) = kept.next() => (None, returned.unwrap_or_default()),
+        };
+        let Some(replies) = replies.upgrade() else {
+            return;
+        };
+        for message in own.iter().chain(&kept_by_lapin) {
+            replies.refuse(message);
         }
     }
 }

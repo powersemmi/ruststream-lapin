@@ -35,7 +35,7 @@ export const words = {
 
 <Diagram name="design" words={words} />
 
-本 crate 在 [lapin](https://docs.rs/lapin/4.12.0/lapin/) 之上实现核心的 Broker trait，lapin 是一个纯 Rust 的 AMQP 0.9.1 客户端。它上面的运行时对每个 Broker 都相同。所有 RabbitMQ 特有的内容都在本 crate 中：[队列描述符](rabbitmq/queues.md)、结算所发送的帧、重试的去向，以及三种[发布模式](rabbitmq/publishing.md)。
+本 crate 在 [lapin](https://docs.rs/lapin/4.13.0/lapin/) 之上实现核心的 Broker trait，lapin 是一个纯 Rust 的 AMQP 0.9.1 客户端。它上面的运行时对每个 Broker 都相同。所有 RabbitMQ 特有的内容都在本 crate 中：[队列描述符](rabbitmq/queues.md)、结算所发送的帧、重试的去向，以及三种[发布模式](rabbitmq/publishing.md)。
 
 一个 Broker 打开一个连接。每个订阅在自己的信道上消费，所以它的预取窗口和它的错误都只属于它自己。发后即忘的发布者共用一个信道。发布者确认模式的发布者、事务发布者和请求方各自在首次使用时打开自己的信道，因为确认模式、事务和回复消费者都是信道状态。
 

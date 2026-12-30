@@ -24,6 +24,8 @@ pub(crate) struct Inbox {
     address: String,
     correlation_id: String,
     replies: DeliveryReceiver,
+    /// How a `mandatory` request no subscription took ends.
+    refused: Option<AmqpError>,
 }
 
 impl Inbox {
@@ -37,6 +39,7 @@ impl Inbox {
             address,
             correlation_id: format!("rs-{seq}"),
             replies,
+            refused: None,
         }
     }
 
@@ -72,13 +75,20 @@ impl Inbox {
         exchange: &str,
         msg: &OutgoingMessage<'_>,
         settings: &LapinPublishOptions,
+        mandatory: bool,
     ) -> Result<Self, AmqpError> {
         bus.ensure_live(msg.name())?;
-        let inbox = Self::open(bus);
+        let mut inbox = Self::open(bus);
         let mut headers: HeaderMap = msg.headers().clone();
         headers.insert("reply-to", inbox.address.clone());
         headers.insert("correlation-id", inbox.correlation_id.clone());
-        bus.publish(exchange, msg.name(), msg.payload(), &headers, settings)?;
+        let routed = bus.route(exchange, msg.name(), msg.payload(), &headers, settings)?;
+        if mandatory && !routed {
+            inbox.refused = Some(AmqpError::Unroutable {
+                exchange: exchange.to_owned(),
+                routing_key: msg.name().to_owned(),
+            });
+        }
         Ok(inbox)
     }
 
@@ -86,8 +96,12 @@ impl Inbox {
     ///
     /// # Errors
     ///
-    /// Returns [`AmqpError::Closed`] when the connection shuts down under the request.
+    /// Returns [`AmqpError::Closed`] when the connection shuts down under the request, and
+    /// [`AmqpError::Unroutable`] for a `mandatory` request no subscription took.
     pub(crate) async fn answer(&mut self) -> Result<LapinMessage, AmqpError> {
+        if let Some(refused) = self.refused.take() {
+            return Err(refused);
+        }
         let mut tag = 1;
         loop {
             let Some(delivery) = self.replies.recv().await else {

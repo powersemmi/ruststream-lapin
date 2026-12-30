@@ -160,6 +160,17 @@ impl Routes {
         Some(self.dispatched.get(queue).copied().unwrap_or_default() % consumers)
     }
 
+    /// Whether `queue` is there to take a message: one a subscription declared or opened, or
+    /// consumes.
+    fn takes(&self, queue: &str) -> bool {
+        self.stored.contains_key(queue)
+            || self.queues.contains_key(queue)
+            || self
+                .consumers
+                .values()
+                .any(|consumer| consumer.queue == queue)
+    }
+
     /// The queues a message published to `exchange` under `routing_key` reaches, each once.
     ///
     /// The default exchange routes to the queue of the routing key's name. Every other exchange
@@ -390,6 +401,23 @@ impl Bus {
         headers: &HeaderMap,
         options: &LapinPublishOptions,
     ) -> Result<(), AmqpError> {
+        self.route(exchange, routing_key, payload, headers, options)
+            .map(drop)
+    }
+
+    /// [`publish`](Self::publish), answering whether a queue took the message.
+    ///
+    /// # Errors
+    ///
+    /// As [`publish`](Self::publish).
+    pub(crate) fn route(
+        &self,
+        exchange: &str,
+        routing_key: &str,
+        payload: &[u8],
+        headers: &HeaderMap,
+        options: &LapinPublishOptions,
+    ) -> Result<bool, AmqpError> {
         let properties = self.check(exchange, routing_key, headers, options)?;
         Self::check_size(routing_key, payload.len())?;
         let payload = Bytes::copy_from_slice(payload);
@@ -409,10 +437,14 @@ impl Bus {
             redelivered: false,
             returns: None,
         };
+        let routed = {
+            let routes = self.routes();
+            queues.iter().any(|queue| routes.takes(queue))
+        };
         for queue in queues {
             self.deliver(&queue, delivery.clone());
         }
-        Ok(())
+        Ok(routed)
     }
 
     /// Refuses a body over the server's `max_message_size`, as the server refuses it when the
