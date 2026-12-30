@@ -1,5 +1,6 @@
 //! The crate error type shared by broker, publishers, subscribers, and the requester.
 
+use std::borrow::Cow;
 use std::error::Error as StdError;
 use std::time::Duration;
 
@@ -37,6 +38,19 @@ pub enum AmqpError {
     #[error("amqp request error: {0}")]
     Request(#[source] Box<dyn StdError + Send + Sync>),
 
+    /// No queue took a request published with
+    /// [`LapinRequest::mandatory`](crate::LapinRequest::mandatory): the server returned it.
+    #[error(
+        "amqp request is unroutable: no queue took routing key {routing_key:?} on {}",
+        named(.exchange)
+    )]
+    Unroutable {
+        /// The exchange the request was published to; empty for the default exchange.
+        exchange: String,
+        /// The routing key the request was published under.
+        routing_key: String,
+    },
+
     /// The time of a request ran out: no reply arrived in it, or the request could not be sent
     /// in it.
     ///
@@ -69,6 +83,15 @@ pub enum AmqpError {
     /// The message names the offending option and the remediation.
     #[error("invalid options: {0}")]
     InvalidOptions(String),
+}
+
+/// How an error names `exchange`.
+fn named(exchange: &str) -> Cow<'_, str> {
+    if exchange.is_empty() {
+        Cow::Borrowed("the default exchange")
+    } else {
+        Cow::Owned(format!("exchange {exchange:?}"))
+    }
 }
 
 /// A `tx.commit` that was sent and not confirmed: the source of the [`AmqpError::Publish`] it

@@ -99,6 +99,7 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct LapinRequest {
     options: PublishOptions,
     timeout: Duration,
+    mandatory: bool,
 }
 
 impl Default for LapinRequest {
@@ -112,6 +113,7 @@ impl Default for LapinRequest {
                 ..PublishOptions::default()
             },
             timeout: DEFAULT_TIMEOUT,
+            mandatory: false,
         }
     }
 }
@@ -138,6 +140,94 @@ impl LapinRequest {
     /// One request departs from this with the publish builder's `timeout` step.
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Ends a request as soon as the server says that no queue took it, with
+    /// [`AmqpError::Unroutable`], instead of letting it wait out its time. Off by default.
+    ///
+    /// The requests carry the AMQP `mandatory` flag and the requester's channel is in confirm
+    /// mode. A plain [`send`](ruststream::Publisher::send) through the same requester carries no
+    /// flag. An `x-delayed-message` exchange returns a message it delivers later, so it does not
+    /// go together with this setting.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::error::Error;
+    /// use std::iter;
+    /// use std::time::Duration;
+    ///
+    /// use ruststream::runtime::RETRY_COUNT_HEADER;
+    /// use ruststream_lapin::AmqpError;
+    /// use ruststream_lapin::prelude::*;
+    /// use serde::{Deserialize, Serialize};
+    ///
+    /// #[derive(Deserialize)]
+    /// struct Stock {
+    ///     available: bool,
+    /// }
+    ///
+    /// #[derive(Serialize, Outgoing)]
+    /// #[outgoing(name = "inventory.check", response = Stock)]
+    /// struct CheckStock<'a> {
+    ///     sku: &'a str,
+    /// }
+    ///
+    /// /// Whether the server returned the request. The broker's error is a link of the source
+    /// /// chain, so the body names no requester type.
+    /// fn unroutable(error: &(dyn Error + 'static)) -> bool {
+    ///     iter::successors(Some(error), |&cause| cause.source()).any(|cause| {
+    ///         matches!(cause.downcast_ref(), Some(AmqpError::Unroutable { .. }))
+    ///     })
+    /// }
+    ///
+    /// #[subscriber(RabbitQueue::new("orders").delay(Delay::dlx_ttl()))]
+    /// async fn place(
+    ///     sku: &String,
+    ///     ctx: &mut Context<'_>,
+    ///     Out(inventory): Out<impl Requester>,
+    /// ) -> HandlerOutcome {
+    ///     match inventory.message(&CheckStock { sku }).request().response().await {
+    ///         Ok(stock) if stock.available => HandlerOutcome::ack(),
+    ///         Ok(_) => HandlerOutcome::drop(),
+    ///         // With no `inventory.check` queue the order is dead-lettered at once.
+    ///         Err(error) if unroutable(&error) => {
+    ///             tracing::error!(%error, "no inventory to ask");
+    ///             HandlerOutcome::drop()
+    ///         }
+    ///         // Any other failure waits and is tried again, and after ten waits it is
+    ///         // dead-lettered too.
+    ///         Err(error) => {
+    ///             tracing::warn!(%error, "the inventory did not answer");
+    ///             let waits = ctx.headers().get_str(RETRY_COUNT_HEADER);
+    ///             if waits.and_then(|count| count.parse().ok()).unwrap_or(0) >= 10 {
+    ///                 return HandlerOutcome::drop();
+    ///             }
+    ///             HandlerOutcome::retry_after(Duration::from_secs(30))
+    ///         }
+    ///     }
+    /// }
+    ///
+    /// // Declares `orders.dead`: RabbitMQ discards a message dead-lettered to a missing queue.
+    /// #[subscriber("orders.dead")]
+    /// async fn bury(sku: &String) -> HandlerOutcome {
+    ///     tracing::error!(sku, "the order was never placed");
+    ///     HandlerOutcome::ack()
+    /// }
+    ///
+    /// fn app() -> RustStream {
+    ///     let broker = LapinBroker::new("amqp://localhost:5672").declare_topology(true);
+    ///     RustStream::new(AppInfo::new("orders", "0.1.0")).with_broker(broker, |b| {
+    ///         b.include(place)
+    ///             .out(DefaultSlot, LapinRequest::default().mandatory())
+    ///             .dead_letter("orders.dead")
+    ///             .include(bury)
+    ///     })
+    /// }
+    /// ```
+    pub fn mandatory(mut self) -> Self {
+        self.mandatory = true;
         self
     }
 
@@ -196,6 +286,7 @@ impl LapinPublishPolicy for LapinRequest {
             options: self.options,
             exchange,
             timeout: self.timeout,
+            mandatory: self.mandatory,
             state: Arc::new(ChannelCell::new()),
             next_id: Arc::new(AtomicU64::new(0)),
         }
@@ -247,6 +338,7 @@ pub struct LapinRequester {
     /// The policy's exchange again, for a sent request to name without a copy.
     exchange: Arc<str>,
     timeout: Duration,
+    mandatory: bool,
     state: Arc<ChannelCell<Arc<ReplyChannel>>>,
     next_id: Arc<AtomicU64>,
 }
@@ -263,7 +355,7 @@ impl LapinRequester {
         target: &str,
     ) -> Result<Arc<ReplyChannel>, AmqpError> {
         self.state
-            .get(async move || ReplyChannel::open(conn, target).await)
+            .get(async move || ReplyChannel::open(conn, target, self.mandatory).await)
             .await
     }
 
@@ -300,7 +392,7 @@ impl LapinRequester {
             Link::Amqp(conn) => conn,
             #[cfg(feature = "testing")]
             Link::InProcess(bus) => {
-                return Inbox::send(bus, &self.options.exchange, msg, settings)
+                return Inbox::send(bus, &self.options.exchange, msg, settings, self.mandatory)
                     .map(Awaited::InProcess);
             }
         };
@@ -316,18 +408,23 @@ impl LapinRequester {
 
         #[cfg(feature = "testing")]
         conn.routes().published(&self.options.exchange, msg.name());
-        // The confirm is not awaited: the reply is the answer.
-        let _confirm = replies
+        // The confirm is not awaited here: the reply is the answer.
+        let owed = replies.owed();
+        let confirm = replies
             .channel()
             .basic_publish(
                 exchange,
                 routing_key,
-                BasicPublishOptions::default(),
+                BasicPublishOptions {
+                    mandatory: self.mandatory,
+                    ..BasicPublishOptions::default()
+                },
                 msg.payload(),
                 properties,
             )
             .await
             .map_err(AmqpError::publish)?;
+        owed.confirm(confirm);
         Ok(Awaited::Server(pending))
     }
 }
@@ -389,17 +486,21 @@ impl LapinRequester {
             convert::properties_for_publish(msg.headers(), &self.options.resolve(options))?;
         #[cfg(feature = "testing")]
         conn.routes().published(&self.options.exchange, msg.name());
-        let _confirm = state
+        let exchange = convert::short(&self.options.exchange, "exchange name")?;
+        let routing_key = convert::short(msg.name(), "routing key")?;
+        let owed = state.owed();
+        let confirm = state
             .channel()
             .basic_publish(
-                convert::short(&self.options.exchange, "exchange name")?,
-                convert::short(msg.name(), "routing key")?,
+                exchange,
+                routing_key,
                 BasicPublishOptions::default(),
                 msg.payload(),
                 properties,
             )
             .await
             .map_err(AmqpError::publish)?;
+        owed.confirm(confirm);
         Ok(())
     }
 }
@@ -414,6 +515,8 @@ impl RequestReply for LapinRequester {
     /// # Errors
     ///
     /// Returns [`AmqpError::RequestTimeout`] when no reply arrives within `timeout`,
+    /// [`AmqpError::Unroutable`] when the policy is
+    /// [`mandatory`](LapinRequest::mandatory) and no queue takes the request,
     /// [`AmqpError::Closed`] once the broker has shut down, and [`AmqpError::Request`] /
     /// [`AmqpError::Publish`] on channel failures.
     ///

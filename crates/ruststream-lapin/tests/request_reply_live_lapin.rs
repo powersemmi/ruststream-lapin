@@ -9,10 +9,14 @@
 //!
 //! Every test is a no-op unless `AMQP_TEST_URL` points at a broker (see `just test-brokers`).
 
+use std::convert::Infallible;
+use std::error::Error;
+use std::pin::pin;
 use std::time::Duration;
-use std::{process, thread};
+use std::{iter, process, thread};
 
-use futures::{Stream, StreamExt};
+use futures::future::join_all;
+use futures::{Stream, StreamExt, poll};
 use lapin::message::Delivery;
 use lapin::options::{
     BasicConsumeOptions, BasicPublishOptions, ExchangeDeclareOptions, ExchangeDeleteOptions,
@@ -20,12 +24,15 @@ use lapin::options::{
 };
 use lapin::{BasicProperties, Channel, Connection, ConnectionProperties, Consumer, ExchangeKind};
 use ruststream::runtime::RequestError;
-use ruststream::{ConnectedBroker, FromFramework, OutgoingMessage, Settle, Subscriber};
+use ruststream::{
+    ConnectedBroker, FromFramework, FromRef, NoResponse, OutgoingMessage, PendingResponse, Settle,
+    Subscriber,
+};
 use ruststream_lapin::prelude::*;
 use ruststream_lapin::{AmqpError, LapinMessage, LapinRequester};
 use serde::{Deserialize, Serialize};
 use tokio::runtime;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout as timeout_future;
 use tracing::subscriber::set_default;
@@ -364,7 +371,7 @@ async fn ended(waiting: JoinHandle<Result<(), AmqpError>>) -> AmqpError {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_reply_channel_closes_with_its_last_holder() {
     let Some(url) = amqp_url() else { return };
-    for auto_recover in [false, true] {
+    for (auto_recover, mandatory) in [(false, false), (true, false), (false, true), (true, true)] {
         let proxy = proxy::Proxy::new(&url).await;
         let mut silent = Silent::open(&url, "last-holder").await;
         let connected = LapinBroker::new(proxy.url.clone())
@@ -373,7 +380,7 @@ async fn the_reply_channel_closes_with_its_last_holder() {
             .await
             .expect("connect");
         // The only holder moves into the request that waits.
-        let requester = connected.requester(Request::default());
+        let requester = connected.requester(policy(mandatory));
         let queue = silent.name.clone();
         let waiting = tokio::spawn(async move {
             requester
@@ -408,6 +415,181 @@ async fn the_reply_channel_closes_with_its_last_holder() {
         connected.shutdown().await.expect("shutdown");
         silent.close().await;
     }
+}
+
+fn policy(mandatory: bool) -> LapinRequest {
+    let policy = LapinRequest::default();
+    if mandatory {
+        policy.mandatory()
+    } else {
+        policy
+    }
+}
+
+/// Whether `error` is the refusal of a request published to `exchange` under `key`.
+fn refused(error: &AmqpError, exchange: &str, key: &str) -> bool {
+    matches!(
+        error,
+        AmqpError::Unroutable { exchange: to, routing_key }
+            if to == exchange && routing_key == key
+    )
+}
+
+// A request no queue takes ends as soon as the server returns it, on the default exchange and on
+// an exchange nothing is bound to. Without `mandatory` the same request waits out its time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unroutable_request_ends_when_the_server_returns_it() {
+    let Some(url) = amqp_url() else { return };
+    let connected = LapinBroker::new(url.clone())
+        .connect()
+        .await
+        .expect("connect");
+    let silent = Silent::open(&url, "unroutable").await;
+    let exchange = format!("ruststream-rpc.unbound-{}", process::id());
+    silent
+        .channel
+        .exchange_declare(
+            exchange.as_str().into(),
+            ExchangeKind::Topic,
+            ExchangeDeclareOptions {
+                auto_delete: true,
+                ..ExchangeDeclareOptions::default()
+            },
+            FieldTable::default(),
+        )
+        .await
+        .expect("declare the exchange");
+    let nowhere = format!("ruststream-rpc.nowhere-{}", process::id());
+    for exchange in ["", exchange.as_str()] {
+        let ask = || OutgoingMessage::new(&nowhere, b"ask");
+        let requester = connected.requester(LapinRequest::default().exchange(exchange).mandatory());
+
+        let error = timeout_future(PROMPT, requester.request(ask(), PATIENT))
+            .await
+            .expect("no waiting out the time")
+            .expect_err("nothing takes it");
+        assert!(refused(&error, exchange, &nowhere), "{error:?}");
+
+        let sent = requester
+            .send_request(ask(), None, Some(PATIENT), FromFramework::__VALUE)
+            .await
+            .expect("sent");
+        match timeout_future(PROMPT, sent.wait())
+            .await
+            .expect("no waiting out the time")
+        {
+            Err(NoResponse::Failed(error)) => {
+                assert!(refused(&error, exchange, &nowhere), "{error:?}");
+            }
+            other => panic!("expected the refusal, got: {other:?}"),
+        }
+
+        // A publish that asks for no answer carries no flag, and is not returned.
+        requester.publish(ask(), None).await.expect("taken");
+        let error = timeout_future(PROMPT, requester.request(ask(), PATIENT))
+            .await
+            .expect("no waiting out the time")
+            .expect_err("nothing takes it");
+        assert!(refused(&error, exchange, &nowhere), "{error:?}");
+
+        let unasked = connected.requester(LapinRequest::default().exchange(exchange));
+        let error = unasked
+            .request(ask(), Duration::from_millis(300))
+            .await
+            .expect_err("nothing takes it");
+        assert!(matches!(error, AmqpError::RequestTimeout(_)), "{error:?}");
+    }
+    connected.shutdown().await.expect("shutdown");
+    silent.close().await;
+}
+
+/// A request to nowhere that the server refuses well before its time.
+async fn refused_at_once(requester: &LapinRequester, nowhere: &str) {
+    let error = timeout_future(
+        PROMPT,
+        requester.request(OutgoingMessage::new(nowhere, b"ask"), PATIENT),
+    )
+    .await
+    .expect("the refusal is not held back")
+    .expect_err("nothing takes it");
+    assert!(refused(&error, "", nowhere), "{error:?}");
+}
+
+/// A request dropped after its frames are queued and before the publish resolves.
+async fn cancelled_mid_publish(requester: &LapinRequester, queue: &str) {
+    let mut request = pin!(requester.request(OutgoingMessage::new(queue, b"ask"), PATIENT));
+    assert!(poll!(request.as_mut()).is_pending(), "cut mid-publish");
+}
+
+// Confirms that come late, with a publish cancelled and another made meanwhile, leave the later
+// refusals to arrive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_confirms_do_not_hold_later_refusals() {
+    let Some(url) = amqp_url() else { return };
+    let proxy = proxy::Proxy::new(&url).await;
+    let silent = Silent::open(&url, "late-confirms").await;
+    let nowhere = format!("ruststream-rpc.late-nowhere-{}", process::id());
+    let connected = LapinBroker::new(proxy.url.clone())
+        .connect()
+        .await
+        .expect("connect");
+    let requester = connected.requester(LapinRequest::default().mandatory());
+    refused_at_once(&requester, &nowhere).await;
+
+    proxy.hold_replies();
+    cancelled_mid_publish(&requester, &silent.name).await;
+    proxy
+        .wait_for(|| proxy.seen(proxy::BASIC_PUBLISH) == 2)
+        .await;
+    let other = ask(&requester, &silent.name);
+    proxy
+        .wait_for(|| proxy.seen(proxy::BASIC_PUBLISH) == 3)
+        .await;
+    proxy.release_replies();
+
+    refused_at_once(&requester, &nowhere).await;
+    other.abort();
+    connected.shutdown().await.expect("shutdown");
+    silent.close().await;
+}
+
+/// A confirm is lost for good, and a request to nowhere is refused all the same.
+async fn after_a_lost_confirm(name: &str, cancel_a_publish: bool) {
+    let Some(url) = amqp_url() else { return };
+    let proxy = proxy::Proxy::new(&url).await;
+    let silent = Silent::open(&url, name).await;
+    let nowhere = format!("ruststream-rpc.{name}-nowhere-{}", process::id());
+    let connected = LapinBroker::new(proxy.url.clone())
+        .connect()
+        .await
+        .expect("connect");
+    let requester = connected.requester(LapinRequest::default().mandatory());
+    refused_at_once(&requester, &nowhere).await;
+
+    proxy.lose_next_confirm();
+    let unconfirmed = ask(&requester, &silent.name);
+    proxy.wait_for(|| proxy.seen(proxy::BASIC_ACK) == 2).await;
+    if cancel_a_publish {
+        cancelled_mid_publish(&requester, &silent.name).await;
+        proxy
+            .wait_for(|| proxy.seen(proxy::BASIC_PUBLISH) == 3)
+            .await;
+    }
+
+    refused_at_once(&requester, &nowhere).await;
+    unconfirmed.abort();
+    connected.shutdown().await.expect("shutdown");
+    silent.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_confirm_does_not_hold_later_refusals() {
+    after_a_lost_confirm("lost-confirm", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_publish_cancelled_after_a_lost_confirm_does_not_hold_later_refusals() {
+    after_a_lost_confirm("lost-cancel", true).await;
 }
 
 // A request whose time runs out before it could be sent says which one it was, like one that was
@@ -449,18 +631,84 @@ async fn a_request_not_sent_in_time_says_which_one_in_a_warning() {
     connected.shutdown().await.expect("shutdown");
 }
 
+// The server may acknowledge several publishes at once, and then a return arrives with the confirm
+// of another request: each refusal still ends its own request, and no other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_refusal_among_a_hundred_requests_ends_its_own_request() {
+    let Some(url) = amqp_url() else { return };
+    let connected = LapinBroker::new(url.clone())
+        .connect()
+        .await
+        .expect("connect");
+    let mut silent = Silent::open(&url, "hundred").await;
+    let name = silent.name.clone();
+    let requester = connected.requester(LapinRequest::default().mandatory());
+
+    let asks = (0..100_u32).map(|number| {
+        let key = if number % 10 == 0 {
+            format!("{name}.nowhere-{number}")
+        } else {
+            name.clone()
+        };
+        let requester = requester.clone();
+        async move {
+            let body = format!("{number}");
+            let answer = requester
+                .request(OutgoingMessage::new(&key, body.as_bytes()), PATIENT)
+                .await;
+            (number, key, answer)
+        }
+    });
+    let responding = async {
+        for _ in 0..90 {
+            let request = silent.arrived().await;
+            let reply_to = request.properties.reply_to().clone().expect("reply-to");
+            let id = request.properties.correlation_id().clone().expect("id");
+            silent
+                .channel
+                .basic_publish(
+                    "".into(),
+                    reply_to,
+                    BasicPublishOptions::default(),
+                    &request.data,
+                    BasicProperties::default().with_correlation_id(id),
+                )
+                .await
+                .expect("reply");
+        }
+    };
+    let (answers, ()) = timeout_future(PROMPT, async { tokio::join!(join_all(asks), responding) })
+        .await
+        .expect("no waiting out the time");
+
+    for (number, key, answer) in answers {
+        match answer {
+            Ok(reply) => {
+                assert_ne!(number % 10, 0, "request {number} got a reply");
+                assert_eq!(reply.payload(), format!("{number}").as_bytes());
+            }
+            Err(error) => assert!(
+                number % 10 == 0 && refused(&error, "", &key),
+                "request {number}: {error:?}"
+            ),
+        }
+    }
+    connected.shutdown().await.expect("shutdown");
+    silent.close().await;
+}
+
 // A request in flight must not outlive the broker, with and without recovery.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_request_waiting_for_its_reply_ends_when_the_broker_shuts_down() {
     let Some(url) = amqp_url() else { return };
-    for auto_recover in [false, true] {
+    for (auto_recover, mandatory) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut silent = Silent::open(&url, "shutdown").await;
         let connected = LapinBroker::new(url.clone())
             .auto_recover(auto_recover)
             .connect()
             .await
             .expect("connect");
-        let requester = connected.requester(Request::default());
+        let requester = connected.requester(policy(mandatory));
         let waiting = ask(&requester, &silent.name);
         silent.arrived().await;
         connected.shutdown().await.expect("shutdown");
@@ -480,7 +728,7 @@ async fn a_request_waiting_for_its_reply_ends_when_the_broker_shuts_down() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_closed_channel_ends_every_request_waiting_on_it() {
     let Some(url) = amqp_url() else { return };
-    for auto_recover in [false, true] {
+    for (auto_recover, mandatory) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut silent = Silent::open(&url, "closed-channel").await;
         let exchange = format!("ruststream-rpc.doomed-{}", process::id());
         silent
@@ -509,7 +757,7 @@ async fn a_closed_channel_ends_every_request_waiting_on_it() {
             .connect()
             .await
             .expect("connect");
-        let requester = connected.requester(Request::default().exchange(&exchange));
+        let requester = connected.requester(policy(mandatory).exchange(&exchange));
         let waiting = [ask(&requester, &silent.name), ask(&requester, &silent.name)];
         silent.arrived().await;
         silent.arrived().await;
@@ -652,4 +900,100 @@ async fn a_request_with_a_reply_header_of_its_own_never_reaches_the_server() {
     assert!(nothing.is_err(), "a refused request reached the queue");
     connected.shutdown().await.expect("shutdown");
     silent.close().await;
+}
+
+/// Whether the server returned the request: the broker's error is a link of the source chain.
+fn unroutable(error: &(dyn Error + 'static)) -> bool {
+    iter::successors(Some(error), |&cause| cause.source()).any(|cause| {
+        matches!(
+            cause.downcast_ref::<AmqpError>(),
+            Some(AmqpError::Unroutable { .. })
+        )
+    })
+}
+
+#[derive(Debug, Deserialize, Outgoing, Serialize)]
+#[outgoing(response = Stock)]
+struct RoutedAsk {
+    sku: String,
+}
+
+/// Where the handler reports what it made of a failed request.
+#[derive(Clone)]
+struct Verdicts {
+    routing_key: String,
+    said: mpsc::UnboundedSender<(bool, String)>,
+}
+
+#[derive(Clone, FromRef)]
+struct VerdictState {
+    verdicts: Verdicts,
+}
+
+#[subscriber(RabbitQueue::new(format!("rs.verdict.{}", process::id())))]
+async fn judge(
+    ask: &CheckStock,
+    Out(inventory): Out<impl Requester>,
+    State(verdicts): State<Verdicts>,
+) -> HandlerOutcome {
+    let asked = inventory
+        .message(&RoutedAsk {
+            sku: ask.sku.clone(),
+        })
+        .to(verdicts.routing_key.clone())
+        .request()
+        .response()
+        .await;
+    if let Err(error) = asked {
+        let chain = iter::successors(Some::<&dyn Error>(&error), |&cause| cause.source())
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        let said = (unroutable(&error), chain.join(" | "));
+        let _ = verdicts.said.send(said);
+    }
+    HandlerOutcome::ack()
+}
+
+// In a handler: a request no queue takes is told from one whose channel the server closed, and
+// only the first is unroutable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handler_tells_a_returned_request_from_a_closed_channel() {
+    let Some(url) = amqp_url() else { return };
+    let orders = format!("rs.verdict.{}", process::id());
+    for (exchange, returned) in [("", true), ("rs.verdict.missing", false)] {
+        let (said, mut verdicts) = mpsc::unbounded_channel();
+        let routing_key = format!("{orders}.nowhere");
+        let app = RustStream::new(AppInfo::new("orders", "0.1.0"))
+            .on_startup(async move |()| {
+                Ok::<_, Infallible>(VerdictState {
+                    verdicts: Verdicts { routing_key, said },
+                })
+            })
+            .with_broker(LapinBroker::new(url.clone()).declare_topology(true), |b| {
+                b.include(judge).out(
+                    DefaultSlot,
+                    Request::default().exchange(exchange).mandatory(),
+                )
+            });
+        let running = app.start().await.expect("start");
+        let client = LapinBroker::new(url.clone())
+            .connect()
+            .await
+            .expect("connect");
+        client
+            .publisher(Publish::default())
+            .publish(OutgoingMessage::new(&orders, br#"{"sku":"widget"}"#), None)
+            .await
+            .expect("publish the order");
+
+        let (is_unroutable, chain) = timeout_future(PROMPT, verdicts.recv())
+            .await
+            .expect("a verdict")
+            .expect("open");
+        assert_eq!(is_unroutable, returned, "{chain}");
+
+        running.shutdown().await.expect("shutdown");
+        client.shutdown().await.expect("shutdown");
+        delete_queues(&url, &[&orders]).await;
+    }
 }

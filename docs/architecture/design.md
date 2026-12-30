@@ -36,7 +36,7 @@ connection, a channel per subscription.
 
 <Diagram name="design" words={words} />
 
-The crate implements the core's broker traits over [lapin](https://docs.rs/lapin/4.12.0/lapin/), a
+The crate implements the core's broker traits over [lapin](https://docs.rs/lapin/4.13.0/lapin/), a
 pure-Rust AMQP 0.9.1 client. The runtime above it is the same for every broker. Everything
 RabbitMQ-specific is in this crate: the [queue descriptors](rabbitmq/queues.md), the frames a
 settlement sends, where a retry goes, and the three [publishing modes](rabbitmq/publishing.md).

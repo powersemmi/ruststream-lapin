@@ -24,6 +24,15 @@ pub(super) const CHANNEL_OPEN: Method = (20, 10);
 /// The client closes a channel.
 #[allow(dead_code)]
 pub(super) const CHANNEL_CLOSE: Method = (20, 40);
+/// The client publishes a message.
+#[allow(dead_code)]
+pub(super) const BASIC_PUBLISH: Method = (60, 40);
+/// The server confirms a publish.
+#[allow(dead_code)]
+pub(super) const BASIC_ACK: Method = (60, 80);
+/// The server answers that a consumer is up.
+#[allow(dead_code)]
+pub(super) const BASIC_CONSUME_OK: Method = (60, 21);
 /// The client asks for a commit.
 #[allow(dead_code)]
 pub(super) const TX_COMMIT: Method = (90, 20);
@@ -46,6 +55,7 @@ pub(super) struct Proxy {
     control: watch::Sender<(bool, u64)>,
     hold: watch::Sender<bool>,
     seen: Seen,
+    lose: Arc<AtomicUsize>,
     task: JoinHandle<()>,
     accepted: Arc<AtomicUsize>,
     active: Arc<AtomicUsize>,
@@ -85,6 +95,8 @@ impl Proxy {
         let (hold, gate) = watch::channel(false);
         let seen = Seen::default();
         let watched = Arc::clone(&seen);
+        let lose = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::clone(&lose);
         let task = tokio::spawn(async move {
             let mut connections = JoinSet::new();
             loop {
@@ -96,6 +108,7 @@ impl Proxy {
                         let mut disconnected = changes.clone();
                         let gate = gate.clone();
                         let watched = Arc::clone(&watched);
+                        let drops = Arc::clone(&drops);
                         connections.spawn(async move {
                             tokio::select! {
                                 _ = disconnected.changed() => {}
@@ -104,8 +117,8 @@ impl Proxy {
                                     let (from_client, to_client) = client.into_split();
                                     let (from_server, to_server) = server.into_split();
                                     // The client opens with an 8 byte protocol header, not a frame.
-                                    let requests = Frames::new(8, Arc::clone(&watched));
-                                    let replies = Frames::new(0, watched);
+                                    let requests = Frames::new(8, Arc::clone(&watched), None);
+                                    let replies = Frames::new(0, watched, Some(drops));
                                     tokio::join!(
                                         forward(from_client, to_server, requests, None),
                                         forward(from_server, to_client, replies, Some(gate)),
@@ -133,6 +146,7 @@ impl Proxy {
             control,
             hold,
             seen,
+            lose,
             task,
             accepted,
             active,
@@ -154,6 +168,12 @@ impl Proxy {
 
     pub(super) fn release_replies(&self) {
         self.hold.send_replace(false);
+    }
+
+    /// The next publisher confirm the server sends never reaches the client. It still counts as
+    /// [`seen`](Self::seen).
+    pub(super) fn lose_next_confirm(&self) {
+        self.lose.fetch_add(1, Ordering::Release);
     }
 
     /// How many times `method` has reached the proxy, a held reply included.
@@ -187,42 +207,64 @@ impl Proxy {
     }
 }
 
-/// Reads the methods out of one direction of an AMQP connection.
+/// Reads the methods out of one direction of an AMQP connection, and hands on its whole frames.
 struct Frames {
     skip: usize,
     buffer: Vec<u8>,
     seen: Seen,
+    /// How many publisher confirms are still to be left out.
+    lose: Option<Arc<AtomicUsize>>,
 }
 
 impl Frames {
-    fn new(skip: usize, seen: Seen) -> Self {
+    fn new(skip: usize, seen: Seen, lose: Option<Arc<AtomicUsize>>) -> Self {
         Self {
             skip,
             buffer: Vec::new(),
             seen,
+            lose,
         }
     }
 
-    fn read(&mut self, bytes: &[u8]) {
+    fn lost(&self, method: Method) -> bool {
+        method == BASIC_ACK
+            && self.lose.as_ref().is_some_and(|lose| {
+                lose.fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+            })
+    }
+
+    /// What of `bytes` and of what was kept before them goes on to the other side.
+    fn read(&mut self, bytes: &[u8]) -> Vec<u8> {
         let skipped = self.skip.min(bytes.len());
         self.skip -= skipped;
+        let mut onward = bytes[..skipped].to_vec();
         self.buffer.extend_from_slice(&bytes[skipped..]);
         // A frame is a type, a channel, a payload size, the payload and an end octet.
         while let Some(header) = self.buffer.first_chunk::<7>() {
             let size = u32::from_be_bytes([header[3], header[4], header[5], header[6]]);
             let length = 8 + size as usize;
             if self.buffer.len() < length {
-                return;
+                break;
             }
-            if header[0] == 1 {
+            let lost = if header[0] == 1 {
                 let method = (
                     u16::from_be_bytes([self.buffer[7], self.buffer[8]]),
                     u16::from_be_bytes([self.buffer[9], self.buffer[10]]),
                 );
                 self.seen.lock().expect("proxy methods").push(method);
+                self.lost(method)
+            } else {
+                false
+            };
+            let frame = self.buffer.drain(..length);
+            if !lost {
+                onward.extend(frame);
             }
-            self.buffer.drain(..length);
         }
+        onward
     }
 }
 
@@ -238,8 +280,7 @@ async fn forward(
     let read = async move {
         let mut chunk = vec![0; 64 * 1024];
         while let Ok(read @ 1..) = from.read(&mut chunk).await {
-            frames.read(&chunk[..read]);
-            if queue.send(chunk[..read].to_vec()).is_err() {
+            if queue.send(frames.read(&chunk[..read])).is_err() {
                 break;
             }
         }

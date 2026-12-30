@@ -648,6 +648,141 @@ async fn a_cut_connection_without_recovery_ends_a_waiting_request() {
         .expect("close responder");
 }
 
+/// Declares a queue of its own on `url` and answers every request that reaches it.
+async fn responder(url: &str) -> (Connection, String) {
+    let connection = Connection::connect(url, ConnectionProperties::default())
+        .await
+        .expect("responder");
+    let channel = connection.create_channel().await.expect("channel");
+    let name = unique();
+    channel
+        .queue_declare(
+            name.as_str().into(),
+            QueueDeclareOptions {
+                exclusive: true,
+                ..Default::default()
+            },
+            FieldTable::default(),
+        )
+        .await
+        .expect("queue");
+    let mut requests = channel
+        .basic_consume(
+            name.as_str().into(),
+            "".into(),
+            BasicConsumeOptions {
+                no_ack: true,
+                ..Default::default()
+            },
+            FieldTable::default(),
+        )
+        .await
+        .expect("consume");
+    tokio::spawn(async move {
+        while let Some(Ok(msg)) = requests.next().await {
+            let (Some(reply_to), Some(id)) = (
+                msg.properties.reply_to().clone(),
+                msg.properties.correlation_id().clone(),
+            ) else {
+                continue;
+            };
+            drop(
+                channel
+                    .basic_publish(
+                        "".into(),
+                        reply_to,
+                        BasicPublishOptions::default(),
+                        b"reply",
+                        BasicProperties::default().with_correlation_id(id),
+                    )
+                    .await,
+            );
+        }
+    });
+    (connection, name)
+}
+
+// The channel a recovery restores is in confirm mode again, and the confirms the cut took with it
+// are rejected: a refusal that comes after them still reaches its request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mandatory_requester_is_refused_and_answered_after_a_recovery() {
+    let Some(url) = live::url("AMQP_TEST_URL") else {
+        return;
+    };
+    let proxy = proxy::Proxy::new(&url).await;
+    let broker = LapinBroker::new(&proxy.url)
+        .auto_recover(true)
+        .connect()
+        .await
+        .expect("connect");
+    let (responding, name) = responder(&url).await;
+    let requester = broker.requester(LapinRequest::default().mandatory());
+    requester
+        .request(OutgoingMessage::new(&name, b"ask"), WAIT)
+        .await
+        .expect("the reply channel is open");
+
+    // Nothing the server says arrives, so no confirm of these requests ever does.
+    proxy.hold_replies();
+    let mut unconfirmed = Vec::new();
+    for _ in 0..3 {
+        unconfirmed.push(
+            requester
+                .send_request(
+                    OutgoingMessage::new(&name, b"ask"),
+                    None,
+                    None,
+                    FromFramework::__VALUE,
+                )
+                .await
+                .expect("written"),
+        );
+    }
+    proxy.offline();
+    proxy.wait_for(|| !broker.is_connected()).await;
+    proxy.release_replies();
+    proxy.online();
+    // The reply consumer is the one consumer behind the proxy. The restored channel takes a
+    // request once it is up again.
+    proxy
+        .wait_for(|| proxy.seen(proxy::BASIC_CONSUME_OK) == 2)
+        .await;
+
+    let nowhere = unique();
+    let refused = timeout_future(WAIT, async {
+        loop {
+            match requester
+                .request(
+                    OutgoingMessage::new(&nowhere, b"ask"),
+                    Duration::from_secs(5),
+                )
+                .await
+            {
+                // The client finishes its recovery a moment after the server has answered.
+                Err(AmqpError::Publish(_)) => yield_now().await,
+                outcome => return outcome.map(drop),
+            }
+        }
+    })
+    .await
+    .expect("the restored channel takes a request");
+    assert!(
+        matches!(refused, Err(AmqpError::Unroutable { .. })),
+        "{refused:?}"
+    );
+    requester
+        .request(OutgoingMessage::new(&name, b"ask"), Duration::from_secs(5))
+        .await
+        .expect("a routed request is answered");
+
+    drop(unconfirmed);
+    broker.shutdown().await.expect("shutdown");
+    responding
+        .close(200, "OK".into())
+        .await
+        .expect("close responder");
+}
+
 // The time of a request starts before its channel is opened: a server that does not answer the
 // opening costs the request its time and no more, and nothing is published.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
