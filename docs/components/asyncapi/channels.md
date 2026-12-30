@@ -20,7 +20,7 @@ On a policy with a named [`exchange`](../publishing/exchange.md), the name is th
 On the default exchange the routing key is the queue a message lands in: the binding is `is: queue` with that queue's name.
 A queue's settings belong to the side that declares it, so this binding carries the name alone.
 
-A reply under [`DirectReplyTo`](../request/direct-reply-to.md) goes to the address each request carries.
+A reply under [`ToRequester`](../request/direct-reply-to.md) goes to the address each request carries.
 Its channel therefore has no `address`, and the receive [operation](./operations.md) names the header the address is read from.
 
 ## Example

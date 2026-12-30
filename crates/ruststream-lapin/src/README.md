@@ -142,7 +142,8 @@ item's own documentation keeps the detail.
 
 - [LapinRequest][c-request]: [`LapinRequest`] and its live [`LapinRequester`] over direct
   reply-to.
-- [DirectReplyTo][c-direct-reply-to]: [`DirectReplyTo`], the responder's reply transform.
+- [Responders][c-direct-reply-to]: the core's `ToRequester`, or [`DirectReplyTo`], on the responder's
+  reply.
 
 ## Tooling
 

@@ -82,7 +82,7 @@ Configure a heartbeat in the URI, such as `amqp://localhost:5672?heartbeat=30`, 
 `ConnectedLapinBroker::is_connected()` checks the AMQP connection for a readiness endpoint: false during disconnection or after shutdown.
 A true result does not mean channel and topology recovery has finished or that workers are healthy; it is separate from the service's runtime health.
 
-Failed publishes are not replayed, and deadlines of RPC requests in flight keep running.
+Failed publishes are not replayed, and a request that waits during a reconnect gets no answer and times out.
 `ServerTxPublish` requires `auto_recover(false)` because transaction state is lost on reconnect.
 If retries run out at startup, connection fails; after startup, the consumer stream yields a terminal consume error and ends.
 

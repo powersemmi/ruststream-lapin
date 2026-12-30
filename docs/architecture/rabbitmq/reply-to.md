@@ -12,7 +12,7 @@ export const words = {
   "consume": ["Requester channel consumes", "amq.rabbitmq.reply-to, no acks"],
   "request": ["Request published on that channel", "with reply-to and a correlation-id"],
   "requests": ["Request queue", "an ordinary queue"],
-  "responder": ["Responder handler", "DirectReplyTo on its reply"],
+  "responder": ["Responder handler", "ToRequester on its reply"],
   "reply": ["Reply on the default exchange", "routing key = the reply-to it got"],
   "back": ["Requester channel", "receives it, no queue between"],
   "resolved": ["The request resolves", "matched by its correlation-id"],
@@ -43,17 +43,27 @@ the requester has to send the request again.
 [`LapinRequester`](api:ruststream_lapin::LapinRequester) opens a channel of its own on the first
 request, starts the reply consumer on it, and publishes every request on that channel. Each
 request carries a generated `correlation-id`, and the reply with the same id resolves the call.
-One task per requester reads the replies, on the runtime the broker connected on. A channel
-error closes the channel and loses the replies in flight; the next request opens a new one. The
-per-request timeout is what ends a request whose reply never comes.
+One task per requester reads the replies, on the runtime the broker connected on.
+
+A request waits 10 seconds for its reply unless the policy or the call says otherwise, and the
+time covers the sending. A timeout is logged with the exchange and the routing key. When the
+broker is shut down, a request ends at once with an error. It ends the same way when the server
+closes the channel, and the error then carries the reason the server gave. The next request opens
+a new channel. With automatic recovery, a request that waits during a reconnect gets no answer and
+times out.
+
+With [`mandatory()`](api:ruststream_lapin::LapinRequest::mandatory) the server returns a request
+that no queue takes, and it ends at once. It is off by default, and every request then costs more.
+An `x-delayed-message` exchange returns a message it delivers later, so it does not go together
+with this setting.
 
 Requests are transient by default: a request nobody waits for after its timeout gains nothing from
 surviving a restart. [`LapinRequest::persistent`](api:ruststream_lapin::LapinRequest::persistent)
 turns persistence on.
 
 The responder is an ordinary handler with a reply.
-[`DirectReplyTo`](api:ruststream_lapin::DirectReplyTo), mounted as a transform of its reply,
-sends each reply to the address the request named and echoes its `correlation-id`. A reply arrives
+The core's [`ToRequester`](api:ruststream::runtime::ToRequester), mounted as a transform of its
+reply, sends each reply to the address the request named and echoes its `correlation-id`. A reply arrives
 on a consumer without acknowledgements, so settling it does nothing.
 
 The protocol rules are RabbitMQ's
