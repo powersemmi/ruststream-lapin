@@ -11,15 +11,23 @@
 #![cfg(feature = "testing")]
 
 use std::convert::Infallible;
+use std::fmt::{Debug, Write};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use tokio::time::{Instant, timeout};
+
 use ruststream::codec::{Codec, JsonCodec};
+use ruststream::runtime::RequestError;
 use ruststream::testing::{InProcess, TestApp};
 use ruststream::{ConnectedBroker, FromRef, OutgoingMessage, Settle, Subscriber};
-use ruststream_lapin::AmqpError;
 use ruststream_lapin::prelude::*;
+use ruststream_lapin::{AmqpError, ConnectedLapinBroker, LapinMessage};
 use serde::{Deserialize, Serialize};
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Id, Record};
+use tracing::subscriber::set_default;
+use tracing::{Event, Level, Metadata};
 
 /// The address the service's broker is built with; the in-process mode dials nothing.
 const URI: &str = "amqp://localhost:5672";
@@ -351,4 +359,210 @@ async fn a_request_waiting_for_its_reply_ends_when_the_broker_shuts_down() {
         matches!(outcome, Err(AmqpError::Closed { .. })),
         "a shutdown under a waiting request must report the closed transport, got: {outcome:?}"
     );
+}
+
+#[derive(Debug, Serialize, Outgoing)]
+#[outgoing(name = "inventory.asked", response = Stock)]
+struct Ask {
+    sku: String,
+}
+
+fn ask() -> Ask {
+    Ask {
+        sku: "widget".to_owned(),
+    }
+}
+
+/// A broker in process with a subscription on the name of [`Ask`].
+async fn silent_broker() -> (
+    ConnectedLapinBroker,
+    impl Subscriber<Message = LapinMessage>,
+) {
+    let broker = LapinBroker::new(URI)
+        .connect_in_process()
+        .await
+        .expect("connect");
+    let silent = broker
+        .subscribe(RabbitQueue::new("inventory.asked"))
+        .await
+        .expect("subscribe");
+    (broker, silent)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sent_request_ends_when_the_broker_shuts_down() {
+    let (broker, _silent) = silent_broker().await;
+    let requester = broker.requester(LapinRequest::default());
+    let sent = requester.message(&ask()).request().await.expect("sent");
+
+    broker.shutdown().await.expect("shutdown");
+    let outcome = sent.response().await;
+
+    assert!(
+        matches!(outcome, Err(RequestError::Failed(AmqpError::Closed { .. }))),
+        "a shutdown under a sent request reports the closed transport, got {outcome:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_time_of_a_request_comes_from_the_policy_and_from_the_call() {
+    let (broker, _silent) = silent_broker().await;
+    let requester = broker.requester(LapinRequest::default().timeout(Duration::from_secs(3)));
+
+    let started = Instant::now();
+    let by_policy = requester.message(&ask()).request().response().await;
+    assert!(
+        matches!(by_policy, Err(RequestError::TimedOut)),
+        "{by_policy:?}"
+    );
+    assert_eq!(started.elapsed(), Duration::from_secs(3));
+
+    let started = Instant::now();
+    let by_call = requester
+        .message(&ask())
+        .timeout(Duration::from_secs(20))
+        .request()
+        .response()
+        .await;
+    assert!(
+        matches!(by_call, Err(RequestError::TimedOut)),
+        "{by_call:?}"
+    );
+    assert_eq!(started.elapsed(), Duration::from_secs(20));
+
+    let unsaid = broker.requester(LapinRequest::default());
+    let started = Instant::now();
+    let by_default = unsaid.message(&ask()).request().response().await;
+    assert!(
+        matches!(by_default, Err(RequestError::TimedOut)),
+        "{by_default:?}"
+    );
+    assert_eq!(started.elapsed(), Duration::from_secs(10));
+    broker.shutdown().await.expect("shutdown");
+}
+
+// The requester fills both headers for itself, so one that is already there would be lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_that_carries_a_reply_header_of_its_own_is_refused_before_it_is_sent() {
+    let (broker, mut silent) = silent_broker().await;
+    let requester = broker.requester(LapinRequest::default());
+
+    for name in ["correlation-id", "reply-to"] {
+        let mut headers = HeaderMap::new();
+        headers.insert(name, "mine");
+        let outcome = requester
+            .message(&ask())
+            .with_headers(headers)
+            .request()
+            .await
+            .map(drop);
+        assert!(
+            matches!(
+                &outcome,
+                Err(RequestError::NotSent(error)) if error.to_string().contains(name)
+            ),
+            "{name}: {outcome:?}"
+        );
+    }
+
+    let mut stream = std::pin::pin!(silent.stream());
+    let nothing = timeout(MISS_TIMEOUT, futures::StreamExt::next(&mut stream)).await;
+    assert!(nothing.is_err(), "a refused request reached the queue");
+    broker.shutdown().await.expect("shutdown");
+}
+
+/// The warnings the crate logs on this thread, one line of fields each.
+#[derive(Clone, Default)]
+pub(crate) struct Warnings(Arc<Mutex<Vec<String>>>);
+
+impl Warnings {
+    /// Holds that one warning was logged, and that it says every one of `fields`.
+    pub(crate) fn assert_one(&self, fields: &[&str]) {
+        let lines = self.0.lock().expect("warnings").clone();
+        assert_eq!(lines.len(), 1, "one warning: {lines:?}");
+        for field in fields {
+            assert!(lines[0].contains(field), "{field} in {}", lines[0]);
+        }
+    }
+}
+
+struct Fields<'a>(&'a mut String);
+
+impl Visit for Fields<'_> {
+    fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+        write!(self.0, "{}={value:?};", field.name()).expect("a String takes any text");
+    }
+}
+
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        metadata.target() == "ruststream_lapin" && *metadata.level() == Level::WARN
+    }
+
+    fn event(&self, event: &Event<'_>) {
+        let mut line = String::new();
+        event.record(&mut Fields(&mut line));
+        self.0.lock().expect("warnings").push(line);
+    }
+
+    fn new_span(&self, _: &Attributes<'_>) -> Id {
+        Id::from_u64(1)
+    }
+
+    fn record(&self, _: &Id, _: &Record<'_>) {}
+    fn record_follows_from(&self, _: &Id, _: &Id) {}
+    fn enter(&self, _: &Id) {}
+    fn exit(&self, _: &Id) {}
+}
+
+// `TimedOut` has no room for a text, so the warning is where a service reads which request it was.
+#[tokio::test(start_paused = true)]
+async fn a_request_that_times_out_says_which_one_in_a_warning() {
+    let (broker, _silent) = silent_broker().await;
+    let requester = broker.requester(LapinRequest::default().timeout(Duration::from_secs(3)));
+    let warnings = Warnings::default();
+    let logging = set_default(warnings.clone());
+
+    let outcome = requester.message(&ask()).request().response().await;
+    drop(logging);
+
+    assert!(
+        matches!(outcome, Err(RequestError::TimedOut)),
+        "{outcome:?}"
+    );
+    warnings.assert_one(&[
+        "message=no response to the request came in time",
+        r#"exchange="""#,
+        r#"routing_key="inventory.asked""#,
+        "waited=3s",
+    ]);
+    broker.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_over_request_reply_that_times_out_says_which_one_in_a_warning() {
+    let (broker, _silent) = silent_broker().await;
+    let requester = broker.requester(LapinRequest::default());
+    let warnings = Warnings::default();
+    let logging = set_default(warnings.clone());
+
+    let outcome = requester
+        .request(
+            OutgoingMessage::new("inventory.asked", b"{}"),
+            Duration::from_secs(3),
+        )
+        .await;
+    drop(logging);
+
+    assert!(
+        matches!(outcome, Err(AmqpError::RequestTimeout(_))),
+        "{outcome:?}"
+    );
+    warnings.assert_one(&[
+        "message=no response to the request came in time",
+        r#"exchange="""#,
+        r#"routing_key="inventory.asked""#,
+        "waited=3s",
+    ]);
+    broker.shutdown().await.expect("shutdown");
 }

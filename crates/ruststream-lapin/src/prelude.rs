@@ -42,7 +42,7 @@
 //!
 //! A handler body names CAPABILITIES: it imports the framework's prelude alone and bounds an
 //! injected publisher with the capability trait it needs (`Out<impl Publisher>`,
-//! `Out<impl TransactionalPublisher>`, `Out<impl RequestReply>`), so no broker type reaches the
+//! `Out<impl TransactionalPublisher>`, `Out<impl Requester>`), so no broker type reaches the
 //! signature and the same handler mounts under any policy the routes file pairs it with. A
 //! routes file names VALUES, and imports this prelude: the framework's own comes with it, and on
 //! top of that every broker in the family spells its mount-site policies the same way -
@@ -62,7 +62,9 @@ pub use ruststream::prelude::*;
 // that value cannot be settled from the glob.
 // `RequestReply` is deprecated in the core; a service built on it keeps compiling.
 #[allow(deprecated)]
-pub use ruststream::{OwnedTransactions, RequestReply, Transaction, TransactionalPublisher};
+pub use ruststream::{
+    OwnedTransactions, RequestReply, Requester, Transaction, TransactionalPublisher,
+};
 
 pub use crate::context::keys::{DeliveryTag, Exchange, Redelivered, RoutingKey};
 pub use crate::{

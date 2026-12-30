@@ -37,10 +37,11 @@ pub enum AmqpError {
     #[error("amqp request error: {0}")]
     Request(#[source] Box<dyn StdError + Send + Sync>),
 
-    /// No reply arrived within the caller's deadline.
+    /// The time of a request ran out: no reply arrived in it, or the request could not be sent
+    /// in it.
     ///
     /// The pending request is dropped; a reply arriving later is discarded.
-    #[error("amqp request timed out after {0:?} without a reply")]
+    #[error("amqp request timed out after {0:?}")]
     RequestTimeout(Duration),
 
     /// An operation ran against a connection that has already shut down.

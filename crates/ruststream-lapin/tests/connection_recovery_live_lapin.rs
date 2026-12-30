@@ -15,8 +15,8 @@ use lapin::types::FieldTable;
 use lapin::uri::AMQPUri;
 use lapin::{BasicProperties, Channel, Connection, ConnectionProperties};
 use ruststream::{
-    BatchSubscriber, Broker, ConnectedBroker, IncomingMessage, OutgoingMessage,
-    PublishMessageError, Publisher, RequestReply, Settle, Subscriber,
+    BatchSubscriber, Broker, ConnectedBroker, FromFramework, IncomingMessage, OutgoingMessage,
+    PublishMessageError, Publisher, RequestReply, Requester, Settle, Subscriber,
 };
 use ruststream_lapin::{
     AmqpError, Delay, LapinBroker, LapinPublish, LapinRequest, RabbitExchange, RabbitQueue,
@@ -646,4 +646,40 @@ async fn a_cut_connection_without_recovery_ends_a_waiting_request() {
         .close(200, "OK".into())
         .await
         .expect("close responder");
+}
+
+// The time of a request starts before its channel is opened: a server that does not answer the
+// opening costs the request its time and no more, and nothing is published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_that_cannot_be_sent_in_its_time_times_out() {
+    let Some(url) = live::url("AMQP_TEST_URL") else {
+        return;
+    };
+    let proxy = proxy::Proxy::new(&url).await;
+    let broker = LapinBroker::new(&proxy.url)
+        .connect()
+        .await
+        .expect("connect");
+    let requester = broker.requester(LapinRequest::default().timeout(Duration::from_millis(500)));
+    proxy.hold_replies();
+
+    let outcome = timeout_future(
+        WAIT,
+        requester.send_request(
+            OutgoingMessage::new("anything", b"{}"),
+            None,
+            None,
+            FromFramework::__VALUE,
+        ),
+    )
+    .await
+    .expect("the time of the request covers the sending")
+    .map(drop);
+
+    assert!(
+        matches!(outcome, Err(AmqpError::RequestTimeout(_))),
+        "{outcome:?}"
+    );
+    proxy.release_replies();
+    broker.shutdown().await.expect("shutdown");
 }
