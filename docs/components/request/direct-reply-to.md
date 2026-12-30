@@ -17,7 +17,7 @@ It names the destination of every reply, so it mounts only over a reply type tha
 Over a type with its own `#[outgoing(name = "..")]` the mount does not compile.
 The name in the mount site's `reply("..")` is the fallback: a request without `reply-to` is answered there, and the generated AsyncAPI document reports it.
 A [`LapinRequest`](./index.md) requester and a requester on another stack both name the reply address this way.
-The crate's [`DirectReplyTo`](api:ruststream_lapin::DirectReplyTo) does the same for a request that names an address.
+The crate's [`DirectReplyTo`](api:ruststream_lapin::DirectReplyTo) does the same.
 
 ## Example
 

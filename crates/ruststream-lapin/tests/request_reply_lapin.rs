@@ -46,7 +46,7 @@ struct Order {
     sku: String,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Outgoing, Serialize)]
 struct CheckStock {
     sku: String,
 }
@@ -661,6 +661,29 @@ async fn a_request_over_request_reply_that_times_out_says_which_one_in_a_warning
         "waited=3s",
     ]);
     broker.shutdown().await.expect("shutdown");
+}
+
+// A `reply-to` with nothing in it is no address: the reply goes where the mount site says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_with_an_empty_reply_to_is_answered_at_the_mount_name() {
+    let (tb, _decisions) = rpc_pair().await;
+    let mut headers = HeaderMap::new();
+    headers.insert("reply-to", "");
+
+    tb.broker::<LapinBroker>()
+        .message(&CheckStock {
+            sku: "widget".to_owned(),
+        })
+        .with_headers(headers)
+        .to("inventory.check")
+        .publish()
+        .await
+        .expect("publish");
+
+    tb.broker::<LapinBroker>()
+        .published::<Stock>("inventory.unrouted")
+        .assert_called_once();
+    tb.shutdown().await.expect("shutdown");
 }
 
 /// Whether the server returned the request: the broker's error is a link of the source chain, so a
