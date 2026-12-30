@@ -318,3 +318,37 @@ async fn requesting_after_shutdown_errors() {
 async fn ack(msg: impl Settle) {
     msg.ack().await.expect("ack");
 }
+
+// The same as against a server: shutting the broker down ends a waiting request at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_waiting_for_its_reply_ends_when_the_broker_shuts_down() {
+    let broker = LapinBroker::new(URI)
+        .connect_in_process()
+        .await
+        .expect("connect");
+    let mut silent = broker
+        .subscribe(RabbitQueue::new("inventory.silent"))
+        .await
+        .expect("subscribe");
+    let requester = broker.requester(LapinRequest::default());
+
+    let waiting = requester.request(
+        OutgoingMessage::new("inventory.silent", b"{}"),
+        Duration::from_secs(30),
+    );
+    let shut_down = async {
+        let mut stream = std::pin::pin!(silent.stream());
+        let asked = futures::StreamExt::next(&mut stream)
+            .await
+            .expect("a request arrives")
+            .expect("delivery ok");
+        ack(asked).await;
+        broker.shutdown().await.expect("shutdown");
+    };
+    let (outcome, ()) = futures::join!(waiting, shut_down);
+
+    assert!(
+        matches!(outcome, Err(AmqpError::Closed { .. })),
+        "a shutdown under a waiting request must report the closed transport, got: {outcome:?}"
+    );
+}

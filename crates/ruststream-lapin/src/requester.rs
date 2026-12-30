@@ -7,28 +7,23 @@
     allow(clippy::infallible_destructuring_match)
 )]
 
-use std::collections::HashMap;
 use std::future::ready;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use futures::StreamExt;
-use futures::future::Either;
-use lapin::Channel;
-use lapin::options::{BasicConsumeOptions, BasicPublishOptions};
-use lapin::types::{FieldTable, ShortString};
+use lapin::options::BasicPublishOptions;
+use lapin::types::ShortString;
 #[cfg(feature = "asyncapi")]
 use ruststream::asyncapi::Bindings;
 use ruststream::{
     Lend, OutgoingMessage, PairError, PublishMessageError, PublishOutcome, PublishPolicy,
     Publisher, RequestReply,
 };
-use tokio::sync::oneshot;
 use tokio::time::timeout as timeout_future;
 
 use crate::broker::{AmqpConnection, ConnectedLapinBroker, Link};
-use crate::channel::{ChannelCell, Holds};
+use crate::channel::ChannelCell;
 use crate::convert;
 use crate::error::AmqpError;
 #[cfg(feature = "testing")]
@@ -36,12 +31,7 @@ use crate::in_process;
 use crate::message::LapinMessage;
 use crate::publish_policy::{LapinPublishPolicy, PublishOptions, publish_policy_bindings};
 use crate::publish_step::LapinPublishOptions;
-use crate::recovery::RecoveringConsumer;
-
-/// The pseudo-queue `RabbitMQ` rewrites per-request for direct reply-to.
-pub(crate) const REPLY_TO: &str = "amq.rabbitmq.reply-to";
-
-type Pending = Mutex<HashMap<String, oneshot::Sender<LapinMessage>>>;
+use crate::replies::{Ended, PendingReply, REPLY_TO, ReplyChannel};
 
 /// The request/reply policy: pure declaration, constructible anywhere, pairing into
 /// [`LapinRequester`].
@@ -165,7 +155,6 @@ impl LapinPublishPolicy for LapinRequest {
             link: connected.link().clone(),
             options: self.0,
             state: Arc::new(ChannelCell::new()),
-            pending: Arc::new(Mutex::new(HashMap::new())),
             next_id: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -179,134 +168,61 @@ impl LapinPublishPolicy for LapinRequest {
 /// reply-to pseudo-queue and a generated `correlation-id`; the responder replies by publishing
 /// to the `reply-to` it received, echoing the `correlation-id`.
 ///
-/// Direct reply-to is at-most-once: replies live in channel state on one broker node, so a
-/// dropped requester channel loses in-flight replies. The per-request timeout is the recovery
-/// mechanism.
+/// Direct reply-to is at-most-once: a reply lives in the state of the requester's channel on one
+/// broker node. A request waiting on a channel that is lost ends at once: [`AmqpError::Closed`]
+/// when the broker was shut down, otherwise [`AmqpError::Request`] with what the server said.
+/// The next request opens another channel. A connection that recovers
+/// ([`auto_recover`](crate::LapinBroker::auto_recover)) does not end a waiting request, and a
+/// reply to it is lost with the old connection: the per-request timeout is the recovery there.
 ///
 /// Obtained by pairing [`LapinRequest`] with a connected broker
 /// ([`ConnectedLapinBroker::requester`](crate::ConnectedLapinBroker::requester)). Clones share
-/// the reply consumer and the pending-request table; like every live handle it aliases the
-/// connection and reports [`AmqpError::Closed`] once the broker has shut down.
+/// the reply channel, which closes once they and the waiting requests are gone. Like every live
+/// handle it aliases the connection and reports [`AmqpError::Closed`] once the broker has shut
+/// down.
 #[derive(Debug, Clone)]
 pub struct LapinRequester {
     link: Link,
     options: PublishOptions,
-    state: Arc<ChannelCell<ReqState>>,
-    pending: Arc<Pending>,
+    state: Arc<ChannelCell<Arc<ReplyChannel>>>,
     next_id: Arc<AtomicU64>,
 }
 
-/// The requester's channel and the reply consumer running on it.
-#[derive(Debug, Clone)]
-struct ReqState {
-    channel: Channel,
-}
-
-impl Holds for ReqState {
-    fn channel(&self) -> &Channel {
-        &self.channel
-    }
-}
-
 impl LapinRequester {
-    /// Opens the requester channel and starts the reply consumer, and does it again once the
-    /// broker closes that channel.
+    /// Opens the requester channel and starts its reply consumer, and does it again once that
+    /// channel is lost.
     ///
-    /// The consumer MUST be up before the first publish carrying the direct reply-to address;
-    /// `RabbitMQ` rejects such a publish with `PRECONDITION_FAILED` otherwise. Opening it on
-    /// first use rather than at pairing time keeps pairing a synchronous constructor call and
-    /// leaves an unused requester without a channel.
-    ///
-    /// A channel-level error closes the channel and takes the reply consumer with it. The
-    /// requests in flight on it are lost, which is what the per-request timeout is for; what the
-    /// requester must not do is stop working for every later request too.
-    async fn state(&self, conn: &Arc<AmqpConnection>, target: &str) -> Result<ReqState, AmqpError> {
+    /// Opening on first use rather than at pairing time keeps pairing a synchronous constructor
+    /// call and leaves an unused requester without a channel.
+    async fn state(
+        &self,
+        conn: &Arc<AmqpConnection>,
+        target: &str,
+    ) -> Result<Arc<ReplyChannel>, AmqpError> {
         self.state
-            .get(async move || {
-                let channel = conn
-                    .live_connection(target)?
-                    .create_channel()
-                    .await
-                    .map_err(AmqpError::request)?;
-                let consumer = channel
-                    .basic_consume(
-                        ShortString::from(REPLY_TO),
-                        ShortString::default(),
-                        BasicConsumeOptions {
-                            no_ack: true,
-                            ..BasicConsumeOptions::default()
-                        },
-                        FieldTable::default(),
-                    )
-                    .await
-                    .map_err(AmqpError::request)?;
-
-                // The task survives reconnects and exits on a terminal channel failure or when every
-                // requester clone is gone (Weak upgrade fails on the next reply). It runs on the
-                // runtime the broker connected on: the request that starts it may come from a
-                // handler on a dedicated thread, whose runtime may stop while later requests
-                // still wait on this dispatcher.
-                let pending = Arc::downgrade(&self.pending);
-                // Replies only need to wait through reconnects when recovery is enabled.
-                let consumer = if conn.auto_recover() {
-                    Either::Right(RecoveringConsumer::new(
-                        Arc::clone(conn),
-                        channel.clone(),
-                        consumer,
-                    ))
-                } else {
-                    Either::Left(consumer)
-                };
-                conn.runtime().spawn(dispatch_replies(consumer, pending));
-
-                Ok(ReqState { channel })
-            })
+            .get(async move || ReplyChannel::open(conn, target).await)
             .await
     }
-}
 
-async fn dispatch_replies(
-    mut consumer: Either<lapin::Consumer, RecoveringConsumer>,
-    pending: Weak<Pending>,
-) {
-    loop {
-        let delivery = match &mut consumer {
-            Either::Left(consumer) => consumer
-                .next()
-                .await
-                .map(|item| item.map_err(AmqpError::consume)),
-            Either::Right(consumer) => consumer.next().await,
-        };
-        let Some(delivery) = delivery else { return };
-        let Ok(delivery) = delivery else {
-            // The channel is failing; consuming further would spin. Outstanding requests fail
-            // by timeout.
-            return;
-        };
-        let Some(pending) = pending.upgrade() else {
-            return;
-        };
-        let correlation_id = delivery
-            .properties
-            .correlation_id()
-            .as_ref()
-            .map(ShortString::as_str);
-        let Some(correlation_id) = correlation_id else {
-            tracing::debug!("dropping direct reply-to delivery without a correlation-id");
-            continue;
-        };
-        let waiter = pending
-            .lock()
-            .expect("pending requests mutex poisoned")
-            .remove(correlation_id);
-        match waiter {
-            // The receiver may have timed out concurrently; nothing to do then.
-            Some(tx) => drop(tx.send(LapinMessage::from_delivery_no_ack(delivery))),
-            None => {
-                tracing::debug!(
-                    correlation_id,
-                    "dropping direct reply-to delivery with no waiter"
-                );
+    /// Enters a request into the table of a channel that is still taking them.
+    async fn enter(
+        &self,
+        conn: &Arc<AmqpConnection>,
+        target: &str,
+        correlation_id: &str,
+    ) -> Result<(Arc<ReplyChannel>, PendingReply), AmqpError> {
+        let mut again = true;
+        loop {
+            let replies = self.state(conn, target).await?;
+            match replies.wait(correlation_id) {
+                Ok(pending) => return Ok((replies, pending)),
+                Err(ended) => {
+                    self.state.discard_if(|held| Arc::ptr_eq(held, &replies));
+                    if matches!(ended, Ended::Shutdown) || !again {
+                        return Err(ended.error(target));
+                    }
+                    again = false;
+                }
             }
         }
     }
@@ -369,7 +285,7 @@ impl LapinRequester {
         #[cfg(feature = "testing")]
         conn.routes().published(&self.options.exchange, msg.name());
         let _confirm = state
-            .channel
+            .channel()
             .basic_publish(
                 convert::short(&self.options.exchange, "exchange name")?,
                 convert::short(msg.name(), "routing key")?,
@@ -411,55 +327,22 @@ impl RequestReply for LapinRequester {
             }
         };
         conn.ensure_live(msg.name())?;
-        let state = self.state(conn, msg.name()).await?;
-
         let correlation_id = format!("rs-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut pending = self
-                .pending
-                .lock()
-                .expect("pending requests mutex poisoned");
-            pending.insert(correlation_id.clone(), tx);
-        }
-        // Every failure path below must reclaim the slot, or it leaks until shutdown.
-        let cleanup = || {
-            let mut pending = self
-                .pending
-                .lock()
-                .expect("pending requests mutex poisoned");
-            pending.remove(&correlation_id);
-        };
+        // Dropping `pending`, on any path below, gives the reply up.
+        let (replies, mut pending) = self.enter(conn, msg.name(), &correlation_id).await?;
 
         let properties =
-            match convert::properties_for_publish(msg.headers(), &self.options.resolve(None)) {
-                Ok(properties) => properties
-                    .with_reply_to(ShortString::from(REPLY_TO))
-                    .with_correlation_id(ShortString::from(correlation_id.clone())),
-                Err(err) => {
-                    cleanup();
-                    return Err(err);
-                }
-            };
-        let exchange = match convert::short(&self.options.exchange, "exchange name") {
-            Ok(exchange) => exchange,
-            Err(err) => {
-                cleanup();
-                return Err(err);
-            }
-        };
-        let routing_key = match convert::short(msg.name(), "routing key") {
-            Ok(routing_key) => routing_key,
-            Err(err) => {
-                cleanup();
-                return Err(err);
-            }
-        };
+            convert::properties_for_publish(msg.headers(), &self.options.resolve(None))?
+                .with_reply_to(ShortString::from(REPLY_TO))
+                .with_correlation_id(ShortString::from(correlation_id));
+        let exchange = convert::short(&self.options.exchange, "exchange name")?;
+        let routing_key = convert::short(msg.name(), "routing key")?;
 
         #[cfg(feature = "testing")]
         conn.routes().published(&self.options.exchange, msg.name());
-        let published = state
-            .channel
+        // The confirm is not awaited: the reply is the answer.
+        let _confirm = replies
+            .channel()
             .basic_publish(
                 exchange,
                 routing_key,
@@ -467,25 +350,134 @@ impl RequestReply for LapinRequester {
                 msg.payload(),
                 properties,
             )
-            .await;
-        if let Err(err) = published {
-            cleanup();
-            return Err(AmqpError::publish(err));
-        }
+            .await
+            .map_err(AmqpError::publish)?;
 
-        match timeout_future(timeout, rx).await {
-            Ok(Ok(reply)) => Ok(reply),
-            // The dispatch task dropped the sender: the reply channel died under us.
-            Ok(Err(_)) => {
-                cleanup();
-                Err(AmqpError::Request(
-                    "the reply consumer stopped before a reply arrived".into(),
-                ))
-            }
-            Err(_) => {
-                cleanup();
-                Err(AmqpError::RequestTimeout(timeout))
-            }
-        }
+        timeout_future(timeout, pending.answer())
+            .await
+            .unwrap_or(Err(AmqpError::RequestTimeout(timeout)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::env;
+    use std::iter::repeat_with;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use futures::future::join_all;
+    use lapin::options::QueueDeclareOptions;
+    use lapin::types::FieldTable;
+    use ruststream::{Broker, ConnectedBroker, OutgoingMessage, RequestReply};
+    use tokio::time::timeout;
+
+    use super::{LapinRequest, Link};
+    use crate::broker::LapinBroker;
+    use crate::error::AmqpError;
+
+    const SILENT: &str = "ruststream-req.dropped";
+
+    // A dropped request must not leave its slot in the table: nobody is left to reclaim it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_dropped_request_leaves_no_entry_behind() {
+        let Ok(url) = env::var("AMQP_TEST_URL") else {
+            assert!(
+                env::var_os("RUSTSTREAM_REQUIRE_LIVE").is_none(),
+                "AMQP_TEST_URL is unset"
+            );
+            return;
+        };
+        let connected = LapinBroker::new(url).connect().await.expect("connect");
+        let requester = connected.requester(LapinRequest::default());
+        // The channel and reply consumer are up first, so every request below is published
+        // before it is dropped.
+        let Link::Amqp(conn) = &requester.link else {
+            unreachable!("a live connection")
+        };
+        requester.state(conn, "nobody").await.expect("channel");
+        // A queue that exists and is never consumed: the server takes every request and nobody
+        // answers it.
+        let silent = conn
+            .live_connection(SILENT)
+            .expect("live")
+            .create_channel()
+            .await
+            .expect("channel");
+        silent
+            .queue_declare(
+                SILENT.into(),
+                QueueDeclareOptions {
+                    exclusive: true,
+                    ..QueueDeclareOptions::default()
+                },
+                FieldTable::default(),
+            )
+            .await
+            .expect("declare");
+
+        let dropped = join_all(
+            repeat_with(|| {
+                timeout(
+                    Duration::from_millis(500),
+                    requester.request(
+                        OutgoingMessage::new(SILENT, b"ask"),
+                        Duration::from_secs(30),
+                    ),
+                )
+            })
+            .take(1000),
+        )
+        .await;
+
+        assert!(
+            dropped.iter().all(Result::is_err),
+            "no request was answered"
+        );
+        let left = requester
+            .state
+            .live()
+            .expect("the channel is open")
+            .waiting();
+        assert_eq!(left, 0, "entries left by 1000 dropped requests");
+        connected.shutdown().await.expect("shutdown");
+    }
+
+    // A request must not wait in a table that is closed: the channel behind it takes no replies.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_that_finds_its_table_closed_takes_a_fresh_channel() {
+        let Ok(url) = env::var("AMQP_TEST_URL") else {
+            assert!(
+                env::var_os("RUSTSTREAM_REQUIRE_LIVE").is_none(),
+                "AMQP_TEST_URL is unset"
+            );
+            return;
+        };
+        let connected = LapinBroker::new(url).connect().await.expect("connect");
+        let requester = connected.requester(LapinRequest::default());
+        let Link::Amqp(conn) = &requester.link else {
+            unreachable!("a live connection")
+        };
+        let stale = requester.state(conn, "nobody").await.expect("channel");
+        // The channel itself still looks open: only its table says that no reply comes.
+        stale.close_for_test();
+
+        let asked = requester
+            .request(
+                OutgoingMessage::new("ruststream-req.nobody", b"ask"),
+                Duration::from_millis(500),
+            )
+            .await;
+
+        assert!(
+            matches!(asked, Err(AmqpError::RequestTimeout(_))),
+            "a fresh channel takes the request, got {asked:?}"
+        );
+        let fresh = requester.state.live().expect("the channel is open");
+        assert!(
+            !Arc::ptr_eq(&stale, &fresh),
+            "the closed table stayed in use"
+        );
+        connected.shutdown().await.expect("shutdown");
     }
 }

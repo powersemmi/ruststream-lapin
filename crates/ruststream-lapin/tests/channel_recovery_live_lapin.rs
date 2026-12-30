@@ -261,15 +261,15 @@ async fn a_refused_confirm_does_not_end_the_publishers_channel() {
 }
 
 // The requester's channel carries its reply consumer, so losing it loses the replies in flight -
-// that is what the per-request timeout is for. What it must not lose is the handle: the next call
-// opens another channel.
+// the request ends at once, with what the server said. What it must not lose is the handle: the
+// next call opens another channel.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_requester_whose_channel_the_broker_closed_opens_another() {
     let Some(url) = amqp_url() else { return };
     let broker = LapinBroker::new(url).connect().await.expect("connect");
 
     // Nobody declared this exchange, so the broker answers the request's publish by closing the
-    // channel, and the timeout is many round trips longer than that answer takes.
+    // channel.
     let missing = unique("no-such-exchange");
     let requester = broker.requester(LapinRequest::default().exchange(&missing));
     let unanswered = requester
@@ -277,8 +277,11 @@ async fn a_requester_whose_channel_the_broker_closed_opens_another() {
         .await
         .expect_err("a request through an exchange that does not exist cannot be answered");
     assert!(
-        matches!(unanswered, AmqpError::RequestTimeout(_)),
-        "no reply within the deadline is a timeout, got {unanswered:?}"
+        matches!(unanswered, AmqpError::Request(_))
+            && unanswered
+                .to_string()
+                .contains(&format!("NOT_FOUND - no exchange '{missing}'")),
+        "the error names what the server refused, got {unanswered}"
     );
 
     assert!(

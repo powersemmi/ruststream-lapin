@@ -22,8 +22,8 @@ use crate::error::AmqpError;
 
 /// What a cell holds: a channel, or a value built around one.
 ///
-/// The requester keeps a dispatch task alongside its channel, so the cell stores the pair and
-/// reads the channel's state through this. A cell is shared by every clone of the handle that
+/// The requester keeps its waiting requests with its channel, so the cell stores both and reads
+/// the channel's state through this. A cell is shared by every clone of the handle that
 /// owns it, which is what the bounds say.
 pub(crate) trait Holds: Clone + Send + Sync {
     fn channel(&self) -> &Channel;
@@ -91,6 +91,15 @@ impl<T: Holds> ChannelCell<T> {
     /// Puts a taken channel back, unless another one has been opened meanwhile.
     pub(crate) fn restore(&self, channel: Arc<T>) {
         self.held.compare_and_swap(&None::<Arc<T>>, Some(channel));
+    }
+
+    /// Lets go of the held value when `stale` says it can serve no more, and of nothing that
+    /// replaced it meanwhile.
+    pub(crate) fn discard_if(&self, stale: impl FnOnce(&T) -> bool) {
+        let held = self.held.load();
+        if held.as_deref().is_some_and(stale) {
+            self.held.compare_and_swap(&*held, None);
+        }
     }
 
     /// The held value, opening one with `open` when there is none or the broker closed the one

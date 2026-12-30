@@ -581,3 +581,69 @@ async fn a_delivery_from_before_a_recovery_settles_nothing_after_it() {
         .await
         .expect("operator close");
 }
+
+// Without recovery a cut connection never comes back, so no reply can: the wait ends with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_connection_without_recovery_ends_a_waiting_request() {
+    let Some(url) = live::url("AMQP_TEST_URL") else {
+        return;
+    };
+    let proxy = proxy::Proxy::new(&url).await;
+    let broker = LapinBroker::new(&proxy.url)
+        .connect()
+        .await
+        .expect("connect");
+    let responder = Connection::connect(&url, ConnectionProperties::default())
+        .await
+        .expect("responder");
+    let channel = responder.create_channel().await.expect("channel");
+    let name = unique();
+    channel
+        .queue_declare(
+            name.as_str().into(),
+            QueueDeclareOptions {
+                exclusive: true,
+                ..Default::default()
+            },
+            FieldTable::default(),
+        )
+        .await
+        .expect("queue");
+    let mut requests = channel
+        .basic_consume(
+            name.as_str().into(),
+            "".into(),
+            BasicConsumeOptions {
+                no_ack: true,
+                ..Default::default()
+            },
+            FieldTable::default(),
+        )
+        .await
+        .expect("consume");
+    let requester = broker.requester(LapinRequest::default());
+    let ask = requester.request(OutgoingMessage::new(&name, b"ask"), Duration::from_secs(30));
+    let cut = async {
+        timeout_future(WAIT, requests.next())
+            .await
+            .expect("request timeout")
+            .expect("request")
+            .expect("delivery");
+        proxy.offline();
+    };
+    let (result, ()) = timeout_future(WAIT, async { tokio::join!(ask, cut) })
+        .await
+        .expect("the request must not wait out its time");
+    assert!(
+        matches!(result, Err(AmqpError::Request(_))),
+        "a lost connection is a request error"
+    );
+    broker
+        .shutdown()
+        .await
+        .expect("shutdown of a lost connection");
+    responder
+        .close(200, "OK".into())
+        .await
+        .expect("close responder");
+}

@@ -9,21 +9,26 @@
 //!
 //! Every test is a no-op unless `AMQP_TEST_URL` points at a broker (see `just test-brokers`).
 
-use std::thread;
 use std::time::Duration;
+use std::{process, thread};
 
 use futures::{Stream, StreamExt};
-use lapin::options::QueueDeleteOptions;
-use lapin::{Connection, ConnectionProperties};
+use lapin::message::Delivery;
+use lapin::options::{
+    BasicConsumeOptions, BasicPublishOptions, ExchangeDeclareOptions, ExchangeDeleteOptions,
+    QueueBindOptions, QueueDeclareOptions, QueueDeleteOptions,
+};
+use lapin::{BasicProperties, Channel, Connection, ConnectionProperties, Consumer, ExchangeKind};
 use ruststream::{ConnectedBroker, OutgoingMessage, Settle, Subscriber};
 use ruststream_lapin::prelude::*;
-use ruststream_lapin::{AmqpError, LapinMessage};
+use ruststream_lapin::{AmqpError, LapinMessage, LapinRequester};
 use serde::{Deserialize, Serialize};
 use tokio::runtime;
 use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 use tokio::time::timeout as timeout_future;
 
-use crate::live;
+use crate::{live, proxy};
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -256,4 +261,267 @@ async fn on_foreign_runtime<Output: Send + 'static>(
     finished
         .await
         .expect("the foreign runtime's work completes")
+}
+
+/// Long enough that only an ending the crate causes can beat [`PROMPT`].
+const PATIENT: Duration = Duration::from_secs(30);
+const PROMPT: Duration = Duration::from_secs(5);
+
+/// A queue that takes requests and answers none, read over a connection of its own, so a test
+/// knows the server has a request before it acts on it.
+struct Silent {
+    connection: Connection,
+    channel: Channel,
+    requests: Consumer,
+    name: String,
+}
+
+impl Silent {
+    async fn open(url: &str, name: &str) -> Self {
+        let name = format!("ruststream-rpc.{name}-{}", process::id());
+        let connection = Connection::connect(url, ConnectionProperties::default())
+            .await
+            .expect("responder connect");
+        let channel = connection
+            .create_channel()
+            .await
+            .expect("responder channel");
+        channel
+            .queue_declare(
+                name.as_str().into(),
+                QueueDeclareOptions {
+                    exclusive: true,
+                    ..QueueDeclareOptions::default()
+                },
+                FieldTable::default(),
+            )
+            .await
+            .expect("declare");
+        let requests = channel
+            .basic_consume(
+                name.as_str().into(),
+                "".into(),
+                BasicConsumeOptions {
+                    no_ack: true,
+                    ..BasicConsumeOptions::default()
+                },
+                FieldTable::default(),
+            )
+            .await
+            .expect("consume");
+        Self {
+            connection,
+            channel,
+            requests,
+            name,
+        }
+    }
+
+    async fn arrived(&mut self) -> Delivery {
+        timeout_future(WAIT, self.requests.next())
+            .await
+            .expect("the request reaches the server")
+            .expect("the consumer is open")
+            .expect("delivery ok")
+    }
+
+    async fn close(self) {
+        self.connection
+            .close(200, "OK".into())
+            .await
+            .expect("responder close");
+    }
+}
+
+/// A request that waits on a task of its own.
+fn ask(requester: &LapinRequester, queue: &str) -> JoinHandle<Result<(), AmqpError>> {
+    let requester = requester.clone();
+    let queue = queue.to_owned();
+    tokio::spawn(async move {
+        requester
+            .request(OutgoingMessage::new(&queue, b"ask"), PATIENT)
+            .await
+            .map(drop)
+    })
+}
+
+async fn ended(waiting: JoinHandle<Result<(), AmqpError>>) -> AmqpError {
+    timeout_future(PROMPT, waiting)
+        .await
+        .expect("the request must not wait out its time")
+        .expect("request task")
+        .expect_err("nobody answered")
+}
+
+// The reply channel belongs to the requester's clones and to the requests that wait on it. With
+// the last of them it closes, and until then a waiting request gets its answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_reply_channel_closes_with_its_last_holder() {
+    let Some(url) = amqp_url() else { return };
+    for auto_recover in [false, true] {
+        let proxy = proxy::Proxy::new(&url).await;
+        let mut silent = Silent::open(&url, "last-holder").await;
+        let connected = LapinBroker::new(proxy.url.clone())
+            .auto_recover(auto_recover)
+            .connect()
+            .await
+            .expect("connect");
+        // The only holder moves into the request that waits.
+        let requester = connected.requester(Request::default());
+        let queue = silent.name.clone();
+        let waiting = tokio::spawn(async move {
+            requester
+                .request(OutgoingMessage::new(&queue, b"ask"), PATIENT)
+                .await
+        });
+        let request = silent.arrived().await;
+        assert_eq!(proxy.seen(proxy::CHANNEL_CLOSE), 0, "a request still waits");
+
+        let reply_to = request.properties.reply_to().clone().expect("reply-to");
+        let id = request.properties.correlation_id().clone().expect("id");
+        silent
+            .channel
+            .basic_publish(
+                "".into(),
+                reply_to,
+                BasicPublishOptions::default(),
+                b"reply",
+                BasicProperties::default().with_correlation_id(id),
+            )
+            .await
+            .expect("reply");
+        let reply = waiting
+            .await
+            .expect("request task")
+            .expect("the channel stayed open for it");
+        assert_eq!(reply.payload(), b"reply");
+
+        proxy
+            .wait_for(|| proxy.seen(proxy::CHANNEL_CLOSE) == 1)
+            .await;
+        connected.shutdown().await.expect("shutdown");
+        silent.close().await;
+    }
+}
+
+// A request in flight must not outlive the broker, with and without recovery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_waiting_for_its_reply_ends_when_the_broker_shuts_down() {
+    let Some(url) = amqp_url() else { return };
+    for auto_recover in [false, true] {
+        let mut silent = Silent::open(&url, "shutdown").await;
+        let connected = LapinBroker::new(url.clone())
+            .auto_recover(auto_recover)
+            .connect()
+            .await
+            .expect("connect");
+        let requester = connected.requester(Request::default());
+        let waiting = ask(&requester, &silent.name);
+        silent.arrived().await;
+        connected.shutdown().await.expect("shutdown");
+
+        let outcome = ended(waiting).await;
+        assert!(
+            matches!(outcome, AmqpError::Closed { .. }),
+            "auto_recover {auto_recover}: {outcome:?}"
+        );
+        silent.close().await;
+    }
+}
+
+// The server closes the requester's channel over one bad publish, and the replies owed to that
+// channel are lost with it. Every request waiting on it ends with what the server said, and the
+// next one is served on a channel of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_channel_ends_every_request_waiting_on_it() {
+    let Some(url) = amqp_url() else { return };
+    for auto_recover in [false, true] {
+        let mut silent = Silent::open(&url, "closed-channel").await;
+        let exchange = format!("ruststream-rpc.doomed-{}", process::id());
+        silent
+            .channel
+            .exchange_declare(
+                exchange.as_str().into(),
+                ExchangeKind::Direct,
+                ExchangeDeclareOptions::default(),
+                FieldTable::default(),
+            )
+            .await
+            .expect("declare the exchange");
+        silent
+            .channel
+            .queue_bind(
+                silent.name.as_str().into(),
+                exchange.as_str().into(),
+                silent.name.as_str().into(),
+                QueueBindOptions::default(),
+                FieldTable::default(),
+            )
+            .await
+            .expect("bind");
+        let connected = LapinBroker::new(url.clone())
+            .auto_recover(auto_recover)
+            .connect()
+            .await
+            .expect("connect");
+        let requester = connected.requester(Request::default().exchange(&exchange));
+        let waiting = [ask(&requester, &silent.name), ask(&requester, &silent.name)];
+        silent.arrived().await;
+        silent.arrived().await;
+
+        silent
+            .channel
+            .exchange_delete(exchange.as_str().into(), ExchangeDeleteOptions::default())
+            .await
+            .expect("delete the exchange");
+        requester
+            .clone()
+            .publish(OutgoingMessage::new(&silent.name, b"lost"), None)
+            .await
+            .expect("the frame leaves before the server answers it");
+
+        let said = format!("NOT_FOUND - no exchange '{exchange}'");
+        for waiting in waiting {
+            let outcome = ended(waiting).await;
+            assert!(
+                matches!(outcome, AmqpError::Request(_)) && outcome.to_string().contains(&said),
+                "auto_recover {auto_recover}: {outcome}"
+            );
+        }
+        assert!(
+            connected.is_connected(),
+            "a channel exception leaves the connection up"
+        );
+
+        silent
+            .channel
+            .exchange_declare(
+                exchange.as_str().into(),
+                ExchangeKind::Direct,
+                ExchangeDeclareOptions {
+                    auto_delete: true,
+                    ..ExchangeDeclareOptions::default()
+                },
+                FieldTable::default(),
+            )
+            .await
+            .expect("declare the exchange again");
+        silent
+            .channel
+            .queue_bind(
+                silent.name.as_str().into(),
+                exchange.as_str().into(),
+                silent.name.as_str().into(),
+                QueueBindOptions::default(),
+                FieldTable::default(),
+            )
+            .await
+            .expect("bind again");
+        let next = ask(&requester, &silent.name);
+        silent.arrived().await;
+        next.abort();
+
+        connected.shutdown().await.expect("shutdown");
+        silent.close().await;
+    }
 }
