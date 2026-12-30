@@ -399,6 +399,16 @@ async fn dispatch_replies(
     }
 }
 
+/// The returned messages lapin kept of cancelled publishes, once every publish so far is confirmed.
+async fn kept_returns(channel: &Channel) -> Vec<BasicReturnMessage> {
+    match channel.wait_for_confirms().await {
+        Ok(returned) => returned,
+        // The confirms a lost connection took with it. After a recovery this is reported once, to
+        // a wait that may have been for later publishes, whose returns are still to come.
+        Err(_) => channel.wait_for_confirms().await.unwrap_or_default(),
+    }
+}
+
 /// Reads the confirms of one channel, so none of them piles up in lapin, and refuses the requests
 /// the server returned. Ends with the channel.
 ///
@@ -418,7 +428,7 @@ async fn read_confirms(
             next = owed.recv() => {
                 match next {
                     Some(Some(confirm)) => confirms.push(confirm),
-                    Some(None) => kept.push(channel.wait_for_confirms()),
+                    Some(None) => kept.push(kept_returns(&channel)),
                     None => return,
                 }
                 continue;
@@ -426,7 +436,7 @@ async fn read_confirms(
             Some(confirmed) = confirms.next() => {
                 (confirmed.ok().and_then(Confirmation::take_message), Vec::new())
             }
-            Some(returned) = kept.next() => (None, returned.unwrap_or_default()),
+            Some(returned) = kept.next() => (None, returned),
         };
         let Some(replies) = replies.upgrade() else {
             return;

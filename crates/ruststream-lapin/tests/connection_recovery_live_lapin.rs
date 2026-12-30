@@ -1,12 +1,15 @@
 //! Connection outages through a private proxy; never restarts the shared `RabbitMQ` server.
 
+use std::iter::repeat_with;
 use std::num::NonZeroUsize;
+use std::pin::pin;
 use std::process::id;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::batches;
-use futures::StreamExt;
+use futures::future::join_all;
+use futures::{StreamExt, poll};
 use lapin::options::{
     BasicConsumeOptions, BasicPublishOptions, ConfirmSelectOptions, QueueDeclareOptions,
     QueueDeleteOptions,
@@ -817,4 +820,88 @@ async fn a_request_that_cannot_be_sent_in_its_time_times_out() {
     );
     proxy.release_replies();
     broker.shutdown().await.expect("shutdown");
+}
+
+// A cut takes the confirms still owed with it, and the client reports that to the next wait for
+// confirms, which a publish cancelled after the recovery starts. The confirm of that publish may
+// carry the refusal of another request, which must arrive all the same. Whether it does is up to
+// the server's timing, so many channels try it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_publish_cancelled_after_a_recovery_does_not_keep_the_refusal_of_another_request() {
+    const CHANNELS: usize = 30;
+    let Some(url) = live::url("AMQP_TEST_URL") else {
+        return;
+    };
+    let proxy = proxy::Proxy::new(&url).await;
+    let broker = LapinBroker::new(&proxy.url)
+        .auto_recover(true)
+        .connect()
+        .await
+        .expect("connect");
+    let (responding, name) = responder(&url).await;
+    let ask = || OutgoingMessage::new(&name, b"ask");
+    let requesters: Vec<_> = repeat_with(|| broker.requester(LapinRequest::default().mandatory()))
+        .take(CHANNELS)
+        .collect();
+    for requester in &requesters {
+        requester
+            .request(ask(), WAIT)
+            .await
+            .expect("the reply channel is open");
+    }
+
+    proxy.hold_replies();
+    let mut unconfirmed = Vec::new();
+    for requester in &requesters {
+        let sent = requester.send_request(ask(), None, None, FromFramework::__VALUE);
+        unconfirmed.push(sent.await.expect("written"));
+    }
+    proxy.offline();
+    proxy.wait_for(|| !broker.is_connected()).await;
+    proxy.release_replies();
+    proxy.online();
+    proxy
+        .wait_for(|| proxy.seen(proxy::BASIC_CONSUME_OK) == 2 * CHANNELS)
+        .await;
+
+    let nowhere = unique();
+    for requester in &requesters {
+        timeout_future(WAIT, async {
+            while let Err(error) = requester.request(ask(), WAIT).await {
+                // The client finishes its recovery a moment after the server has answered.
+                assert!(matches!(error, AmqpError::Publish(_)), "{error:?}");
+                yield_now().await;
+            }
+        })
+        .await
+        .expect("the restored channel takes a request");
+
+        {
+            let mut cancelled = pin!(requester.request(ask(), WAIT));
+            assert!(poll!(cancelled.as_mut()).is_pending(), "cut mid-publish");
+        }
+        let refused = join_all(
+            repeat_with(|| {
+                requester.request(
+                    OutgoingMessage::new(&nowhere, b"ask"),
+                    Duration::from_secs(5),
+                )
+            })
+            .take(30),
+        )
+        .await;
+        for outcome in refused {
+            assert!(
+                matches!(outcome, Err(AmqpError::Unroutable { .. })),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    drop(unconfirmed);
+    broker.shutdown().await.expect("shutdown");
+    responding
+        .close(200, "OK".into())
+        .await
+        .expect("close responder");
 }
