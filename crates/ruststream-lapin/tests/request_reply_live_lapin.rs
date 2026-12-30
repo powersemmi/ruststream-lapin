@@ -503,6 +503,44 @@ async fn an_unroutable_request_ends_when_the_server_returns_it() {
     silent.close().await;
 }
 
+// The server deletes an auto-delete queue with its last consumer, and returns what is sent to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mandatory_request_to_an_auto_deleted_queue_is_unroutable() {
+    let Some(url) = amqp_url() else { return };
+    let connected = LapinBroker::new(url)
+        .declare_topology(true)
+        .connect()
+        .await
+        .expect("connect");
+    let queue = format!("ruststream-rpc.auto-deleted-{}", process::id());
+    let responder = connected
+        .subscribe(RabbitQueue::new(&queue).auto_delete(true))
+        .await
+        .expect("subscribe");
+    drop(responder);
+    let requester = connected.requester(LapinRequest::default().mandatory());
+
+    // The consumer's channel closes in the background, and until then the queue takes requests.
+    let error = timeout_future(WAIT, async {
+        loop {
+            let error = requester
+                .request(
+                    OutgoingMessage::new(&queue, b"ask"),
+                    Duration::from_millis(200),
+                )
+                .await
+                .expect_err("nobody answers");
+            if !matches!(error, AmqpError::RequestTimeout(_)) {
+                return error;
+            }
+        }
+    })
+    .await
+    .expect("the queue goes with its consumer");
+    assert!(refused(&error, "", &queue), "{error:?}");
+    connected.shutdown().await.expect("shutdown");
+}
+
 /// A request to nowhere that the server refuses well before its time.
 async fn refused_at_once(requester: &LapinRequester, nowhere: &str) {
     let error = timeout_future(

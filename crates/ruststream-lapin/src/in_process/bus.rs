@@ -320,7 +320,7 @@ impl Bus {
     }
 
     /// Cancels a consumer. An auto-delete queue goes with its last consumer, and what it kept
-    /// goes with it.
+    /// and what it was declared with go with it.
     pub(crate) fn cancel(&self, id: ConsumerId) {
         let mut routes = self.routes();
         let Some(consumer) = routes.consumers.remove(&id) else {
@@ -337,6 +337,7 @@ impl Bus {
                 .is_some_and(|stored| stored.auto_delete)
         {
             routes.stored.remove(&consumer.queue);
+            routes.queues.remove(&consumer.queue);
         }
     }
 

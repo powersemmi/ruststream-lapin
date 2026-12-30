@@ -260,6 +260,33 @@ fn assert_unroutable<T: Debug>(outcome: Result<T, AmqpError>, expected: &str) {
     );
 }
 
+// An auto-delete queue goes with its last consumer, whether or not the service declared it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mandatory_request_to_an_auto_deleted_queue_is_unroutable() {
+    for declares in [false, true] {
+        let broker = LapinBroker::new(URI)
+            .declare_topology(declares)
+            .connect_in_process()
+            .await
+            .expect("connect");
+        let responder = broker
+            .subscribe(RabbitQueue::new("inventory.nowhere").auto_delete(true))
+            .await
+            .expect("subscribe");
+        drop(responder);
+        let requester = broker.requester(LapinRequest::default().mandatory());
+
+        let asked = requester
+            .request(
+                OutgoingMessage::new("inventory.nowhere", b"{}"),
+                MISS_TIMEOUT,
+            )
+            .await;
+        assert_unroutable(asked, "");
+        broker.shutdown().await.expect("shutdown");
+    }
+}
+
 // A queue a subscription consumes takes the request, so `mandatory` changes nothing for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_mandatory_request_that_is_routed_waits_for_its_reply() {
