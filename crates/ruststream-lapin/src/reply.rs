@@ -1,15 +1,17 @@
 //! The responder half of the direct reply-to convention, packaged as a publish transform.
 
-use ruststream::Str;
-use ruststream::runtime::{ForReply, Names, Outgoing, PublishContext, PublishTransform};
+use ruststream::runtime::{
+    ForReply, Names, Outgoing, PublishContext, PublishTransform, ToRequester,
+};
 
 /// Redirects each reply of a `#[subscriber(.., reply(..))]` handler to the requester's
 /// private reply-to address, echoing its correlation id.
 ///
 /// This is the canonical responder wiring for [request/reply over `RabbitMQ` direct
 /// reply-to](crate::LapinRequester): compose it onto the reply publisher at mount time and the
-/// handler stays a pure request-to-reply function. A request without a `reply-to` header falls
-/// through to the mount site's `reply("..")` name.
+/// handler stays a pure request-to-reply function. It does what the core's [`ToRequester`] does:
+/// a request with no address, its `reply-to` absent, empty or not UTF-8, is answered at the mount
+/// site's `reply("..")` name.
 ///
 /// The transform names the destination per delivery, so it mounts only where nothing has declared
 /// one: the reply type derives `Outgoing` without `#[outgoing(name = "..")]` and the mount site
@@ -66,21 +68,10 @@ impl<C, Options> PublishTransform<ForReply<C>, Options> for DirectReplyTo {
     fn apply(
         &self,
         out: &mut Outgoing<'_>,
-        _options: &mut Option<Options>,
+        options: &mut Option<Options>,
         cx: &PublishContext<'_, C>,
     ) {
-        // Both fields travel as the buffers the delivery already holds: the reply takes a
-        // reference count on the request's bytes instead of copying them per message. A reply-to
-        // that is not UTF-8 is not an address, and falls through to the mount site's name.
-        if let Some(reply_to) = cx.headers().get_shared("reply-to")
-            && let Ok(name) = Str::try_from(reply_to)
-        {
-            out.set_name(name);
-        }
-        if let Some(correlation_id) = cx.headers().get_shared("correlation-id") {
-            out.headers_mut()
-                .insert(Str::from_static("correlation-id"), correlation_id);
-        }
+        ToRequester.apply(out, options, cx);
     }
 }
 // --8<-- [end:transform]
