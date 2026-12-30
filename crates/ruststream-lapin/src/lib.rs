@@ -42,7 +42,7 @@ pub use publish_step::{
 pub use publisher::{ConfirmsPublisher, LapinPublisher, ServerTxPublisher};
 pub use queue::{QueueDescriptor, QueueSpec, RabbitQueue, RabbitQuorumQueue};
 pub use reply::DirectReplyTo;
-pub use requester::{LapinRequest, LapinRequester};
+pub use requester::{LapinPendingResponse, LapinRequest, LapinRequester};
 pub use subscriber::LapinSubscriber;
 pub use transaction::ConfirmsTransaction;
 

@@ -7,6 +7,7 @@
     allow(clippy::infallible_destructuring_match)
 )]
 
+use std::fmt::{self, Debug, Formatter};
 use std::future::ready;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,27 +18,33 @@ use lapin::types::ShortString;
 #[cfg(feature = "asyncapi")]
 use ruststream::asyncapi::Bindings;
 use ruststream::{
-    FromFramework, Lend, OutgoingMessage, PairError, PublishMessageError, PublishOutcome,
-    PublishPolicy, Publisher,
+    FromFramework, Lend, NoResponse, OutgoingMessage, PairError, PendingResponse,
+    PublishMessageError, PublishOutcome, PublishPolicy, Publisher, Requester,
 };
 // Deprecated in the core, and still served.
 #[allow(deprecated)]
 use ruststream::RequestReply;
-use tokio::time::timeout as timeout_future;
+use tokio::time::{Instant, timeout as timeout_future, timeout_at};
 
 use crate::broker::{AmqpConnection, ConnectedLapinBroker, Link};
 use crate::channel::ChannelCell;
 use crate::convert;
 use crate::error::AmqpError;
 #[cfg(feature = "testing")]
-use crate::in_process;
+use crate::in_process::Inbox;
 use crate::message::LapinMessage;
 use crate::publish_policy::{LapinPublishPolicy, PublishOptions, publish_policy_bindings};
 use crate::publish_step::LapinPublishOptions;
-use crate::replies::{Ended, PendingReply, REPLY_TO, ReplyChannel};
+use crate::replies::{Ended, PendingReply, REPLY_TO, ReplyChannel, correlation_id};
+
+/// How long a request waits when neither the policy nor the call says.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The request/reply policy: pure declaration, constructible anywhere, pairing into
 /// [`LapinRequester`].
+///
+/// Each request waits 10 seconds for its response unless [`timeout`](Self::timeout) says
+/// otherwise.
 ///
 /// Requests are published transient (delivery mode 1) by default: a request nobody is waiting
 /// for after the timeout gains nothing from surviving a broker restart. Opt into persistence
@@ -48,20 +55,30 @@ use crate::replies::{Ended, PendingReply, REPLY_TO, ReplyChannel};
 /// ```
 /// use std::time::Duration;
 ///
-/// use ruststream::OutgoingMessage;
 /// use ruststream_lapin::prelude::*;
-/// use serde::Deserialize;
+/// use serde::{Deserialize, Serialize};
 ///
 /// #[derive(Deserialize)]
 /// struct Order {
 ///     sku: String,
 /// }
 ///
+/// #[derive(Deserialize)]
+/// struct Stock {
+///     available: bool,
+/// }
+///
+/// #[derive(Serialize, Outgoing)]
+/// #[outgoing(name = "inventory.check", response = Stock)]
+/// struct CheckStock<'a> {
+///     sku: &'a str,
+/// }
+///
 /// #[subscriber("orders")]
-/// async fn place(order: &Order, Out(inventory): Out<impl RequestReply>) -> HandlerOutcome {
-///     let ask = OutgoingMessage::new("inventory.check", order.sku.as_bytes());
-///     match inventory.request(ask, Duration::from_secs(2)).await {
-///         Ok(reply) if reply.payload() == b"in-stock" => HandlerOutcome::ack(),
+/// async fn place(order: &Order, Out(inventory): Out<impl Requester>) -> HandlerOutcome {
+///     let ask = CheckStock { sku: &order.sku };
+///     match inventory.message(&ask).request().response().await {
+///         Ok(stock) if stock.available => HandlerOutcome::ack(),
 ///         Ok(_) => HandlerOutcome::drop(),
 ///         Err(_) => HandlerOutcome::retry(),
 ///     }
@@ -70,24 +87,32 @@ use crate::replies::{Ended, PendingReply, REPLY_TO, ReplyChannel};
 /// fn app() -> RustStream {
 ///     let broker = LapinBroker::new("amqp://localhost:5672");
 ///     RustStream::new(AppInfo::new("orders", "0.1.0")).with_broker(broker, |b| {
-///         b.include(place)
-///             .out(DefaultSlot, LapinRequest::default().exchange("rpc"))
+///         let policy = LapinRequest::default()
+///             .exchange("rpc")
+///             .timeout(Duration::from_secs(2));
+///         b.include(place).out(DefaultSlot, policy)
 ///     })
 /// }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
-pub struct LapinRequest(PublishOptions);
+pub struct LapinRequest {
+    options: PublishOptions,
+    timeout: Duration,
+}
 
 impl Default for LapinRequest {
     fn default() -> Self {
-        Self(PublishOptions {
-            defaults: LapinPublishOptions {
-                persistent: Some(false),
-                ..LapinPublishOptions::default()
+        Self {
+            options: PublishOptions {
+                defaults: LapinPublishOptions {
+                    persistent: Some(false),
+                    ..LapinPublishOptions::default()
+                },
+                ..PublishOptions::default()
             },
-            ..PublishOptions::default()
-        })
+            timeout: DEFAULT_TIMEOUT,
+        }
     }
 }
 
@@ -98,12 +123,21 @@ impl LapinRequest {
     /// reads it.
     #[cfg(feature = "asyncapi")]
     pub(crate) const fn publish_options(&self) -> &PublishOptions {
-        &self.0
+        &self.options
     }
 
     /// Publishes requests to `exchange` instead of the default exchange.
     pub fn exchange(mut self, exchange: impl Into<String>) -> Self {
-        self.0.exchange = exchange.into();
+        self.options.exchange = exchange.into();
+        self
+    }
+
+    /// How long each request waits for its response, counted from the sending. Defaults to 10
+    /// seconds.
+    ///
+    /// One request departs from this with the publish builder's `timeout` step.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
         self
     }
 
@@ -112,7 +146,7 @@ impl LapinRequest {
     /// One request departs from this with the publish builder's
     /// [`persistent`](crate::LapinPublishSteps::persistent) step.
     pub fn persistent(mut self, persistent: bool) -> Self {
-        self.0.defaults.persistent = Some(persistent);
+        self.options.defaults.persistent = Some(persistent);
         self
     }
 
@@ -121,20 +155,22 @@ impl LapinRequest {
     /// One request departs from this with the publish builder's
     /// [`priority`](crate::LapinPublishSteps::priority) step.
     pub fn priority(mut self, priority: u8) -> Self {
-        self.0.defaults.priority = Some(priority);
+        self.options.defaults.priority = Some(priority);
         self
     }
 
     /// The AMQP per-message `expiration` (TTL) requests carry: the broker drops one once `ttl`
     /// has passed without it being consumed. Unset by default.
     ///
-    /// Pair it with the per-request timeout: a request that expires on the broker fails with
-    /// [`AmqpError::RequestTimeout`] at the caller, without a responder ever seeing it.
+    /// Pair it with the per-request timeout: a request that expires on the broker reaches no
+    /// responder, and its caller waits out the time of the request. The publish builder reports
+    /// that as `RequestError::TimedOut`, [`request`](RequestReply::request) as
+    /// [`AmqpError::RequestTimeout`].
     ///
     /// One request departs from this with the publish builder's
     /// [`expiration`](crate::LapinPublishSteps::expiration) step.
     pub fn expiration(mut self, ttl: Duration) -> Self {
-        self.0.defaults.expiration = Some(ttl);
+        self.options.defaults.expiration = Some(ttl);
         self
     }
 }
@@ -154,18 +190,39 @@ impl PublishPolicy<ConnectedLapinBroker> for LapinRequest {
 
 impl LapinPublishPolicy for LapinRequest {
     fn bind(self, connected: &ConnectedLapinBroker) -> Self::Live {
+        let exchange = Arc::from(self.options.exchange.as_str());
         LapinRequester {
             link: connected.link().clone(),
-            options: self.0,
+            options: self.options,
+            exchange,
+            timeout: self.timeout,
             state: Arc::new(ChannelCell::new()),
             next_id: Arc::new(AtomicU64::new(0)),
         }
     }
 }
 
+/// Where the answer to a sent request arrives.
+enum Awaited {
+    Server(PendingReply),
+    #[cfg(feature = "testing")]
+    InProcess(Inbox),
+}
+
+impl Awaited {
+    async fn answer(&mut self) -> Result<LapinMessage, AmqpError> {
+        match self {
+            Self::Server(pending) => pending.answer().await,
+            #[cfg(feature = "testing")]
+            Self::InProcess(inbox) => inbox.answer().await,
+        }
+    }
+}
+
 /// The live request/reply client over `RabbitMQ` direct reply-to.
 ///
-/// [`request`](RequestReply::request) publishes to the routing key named by
+/// A request, sent through the publish builder (`.message(&value).request()`) or with
+/// [`request`](RequestReply::request), is published to the routing key named by
 /// [`OutgoingMessage::name`] (on the default exchange unless the policy's
 /// [`exchange`](LapinRequest::exchange) says otherwise) with `reply-to` set to the direct
 /// reply-to pseudo-queue and a generated `correlation-id`; the responder replies by publishing
@@ -187,6 +244,9 @@ impl LapinPublishPolicy for LapinRequest {
 pub struct LapinRequester {
     link: Link,
     options: PublishOptions,
+    /// The policy's exchange again, for a sent request to name without a copy.
+    exchange: Arc<str>,
+    timeout: Duration,
     state: Arc<ChannelCell<Arc<ReplyChannel>>>,
     next_id: Arc<AtomicU64>,
 }
@@ -212,12 +272,12 @@ impl LapinRequester {
         &self,
         conn: &Arc<AmqpConnection>,
         target: &str,
-        correlation_id: &str,
+        number: u64,
     ) -> Result<(Arc<ReplyChannel>, PendingReply), AmqpError> {
         let mut again = true;
         loop {
             let replies = self.state(conn, target).await?;
-            match replies.wait(correlation_id) {
+            match replies.wait(number) {
                 Ok(pending) => return Ok((replies, pending)),
                 Err(ended) => {
                     self.state.discard_if(|held| Arc::ptr_eq(held, &replies));
@@ -228,6 +288,47 @@ impl LapinRequester {
                 }
             }
         }
+    }
+
+    /// Writes `msg` as a request. Dropping what comes back, or this future, gives the reply up.
+    async fn send_as_request(
+        &self,
+        msg: &OutgoingMessage<'_>,
+        settings: &LapinPublishOptions,
+    ) -> Result<Awaited, AmqpError> {
+        let conn = match &self.link {
+            Link::Amqp(conn) => conn,
+            #[cfg(feature = "testing")]
+            Link::InProcess(bus) => {
+                return Inbox::send(bus, &self.options.exchange, msg, settings)
+                    .map(Awaited::InProcess);
+            }
+        };
+        conn.ensure_live(msg.name())?;
+        let number = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (replies, pending) = self.enter(conn, msg.name(), number).await?;
+
+        let properties = convert::properties_for_publish(msg.headers(), settings)?
+            .with_reply_to(ShortString::from(REPLY_TO))
+            .with_correlation_id(correlation_id(number));
+        let exchange = convert::short(&self.options.exchange, "exchange name")?;
+        let routing_key = convert::short(msg.name(), "routing key")?;
+
+        #[cfg(feature = "testing")]
+        conn.routes().published(&self.options.exchange, msg.name());
+        // The confirm is not awaited: the reply is the answer.
+        let _confirm = replies
+            .channel()
+            .basic_publish(
+                exchange,
+                routing_key,
+                BasicPublishOptions::default(),
+                msg.payload(),
+                properties,
+            )
+            .await
+            .map_err(AmqpError::publish)?;
+        Ok(Awaited::Server(pending))
     }
 }
 
@@ -307,7 +408,8 @@ impl LapinRequester {
 impl RequestReply for LapinRequester {
     type Reply = LapinMessage;
 
-    /// Sends `msg` and awaits the correlated reply.
+    /// Sends `msg` and awaits the correlated reply. A reply that does not come in time is logged
+    /// as a warning of the target `ruststream_lapin`.
     ///
     /// # Errors
     ///
@@ -324,43 +426,173 @@ impl RequestReply for LapinRequester {
         msg: OutgoingMessage<'_>,
         timeout: Duration,
     ) -> Result<Self::Reply, Self::Error> {
-        let conn = match &self.link {
-            Link::Amqp(conn) => conn,
-            #[cfg(feature = "testing")]
-            Link::InProcess(bus) => {
-                return in_process::request(bus, &self.options, msg, timeout).await;
-            }
+        // A request made this way has no call site to adjust its settings.
+        let mut awaited = self
+            .send_as_request(&msg, &self.options.resolve(None))
+            .await?;
+        timeout_future(timeout, awaited.answer())
+            .await
+            .unwrap_or_else(|_| {
+                warn_out_of_time(NO_RESPONSE, &self.exchange, msg.name(), timeout);
+                Err(AmqpError::RequestTimeout(timeout))
+            })
+    }
+}
+
+/// What the warning of a request out of time says once the request was sent.
+const NO_RESPONSE: &str = "no response to the request came in time";
+/// What it says when the time ran out first.
+const NOT_SENT: &str = "the request was not sent in time";
+
+/// Says which request ran out of time: the errors it ends with do not all carry that.
+fn warn_out_of_time(what: &str, exchange: &str, routing_key: &str, waited: Duration) {
+    tracing::warn!(
+        target: "ruststream_lapin",
+        exchange,
+        routing_key,
+        waited = ?waited,
+        "{what}"
+    );
+}
+
+/// The headers the requester fills for itself.
+const OWN_HEADERS: [&str; 2] = ["correlation-id", "reply-to"];
+
+impl Requester for LapinRequester {
+    type Pending = LapinPendingResponse;
+
+    /// Sends `msg` to the routing key it names and returns once it is written.
+    ///
+    /// The time of the request (`timeout`, or the policy's) starts here, so it covers opening the
+    /// reply channel and any wait to publish. A request not sent by then is logged as a warning
+    /// of the target `ruststream_lapin`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AmqpError::InvalidOptions`] when `msg` carries a `correlation-id` or `reply-to`
+    /// header, which the requester sets itself; [`AmqpError::RequestTimeout`] when the time ran
+    /// out before the request was sent; [`AmqpError::Closed`] once the broker has shut down; and
+    /// [`AmqpError::Request`] / [`AmqpError::Publish`] on channel failures.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future gives the response up. The request itself may still have been
+    /// published.
+    async fn send_request(
+        &self,
+        msg: OutgoingMessage<'_>,
+        options: Option<&Self::Options>,
+        timeout: Option<Duration>,
+        _by: FromFramework,
+    ) -> Result<LapinPendingResponse, AmqpError> {
+        if let Some(name) = OWN_HEADERS
+            .into_iter()
+            .find(|name| msg.headers().get(name).is_some())
+        {
+            return Err(AmqpError::InvalidOptions(format!(
+                "a request sets `{name}` itself; send it without that header"
+            )));
+        }
+        let timeout = timeout.unwrap_or(self.timeout);
+        // A time too long for the clock is no limit.
+        let until = Instant::now().checked_add(timeout);
+        let settings = self.options.resolve(options);
+        let sending = self.send_as_request(&msg, &settings);
+        let awaited = match until {
+            Some(until) => timeout_at(until, sending).await.unwrap_or_else(|_| {
+                let waited = timeout + until.elapsed();
+                warn_out_of_time(NOT_SENT, &self.exchange, msg.name(), waited);
+                Err(AmqpError::RequestTimeout(timeout))
+            })?,
+            None => sending.await?,
         };
-        conn.ensure_live(msg.name())?;
-        let correlation_id = format!("rs-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
-        // Dropping `pending`, on any path below, gives the reply up.
-        let (replies, mut pending) = self.enter(conn, msg.name(), &correlation_id).await?;
+        Ok(LapinPendingResponse {
+            awaited,
+            exchange: Arc::clone(&self.exchange),
+            routing_key: msg.name().into(),
+            timeout,
+            until,
+        })
+    }
+}
 
-        let properties =
-            convert::properties_for_publish(msg.headers(), &self.options.resolve(None))?
-                .with_reply_to(ShortString::from(REPLY_TO))
-                .with_correlation_id(ShortString::from(correlation_id));
-        let exchange = convert::short(&self.options.exchange, "exchange name")?;
-        let routing_key = convert::short(msg.name(), "routing key")?;
+/// A request that is sent and waits for its response, as
+/// [`send_request`](Requester::send_request) of [`LapinRequester`] gives it back.
+///
+/// It owns what receives the response: one that arrives before [`wait`](PendingResponse::wait) is
+/// called is kept, and dropping the value gives the response up.
+///
+/// # Examples
+///
+/// ```
+/// use ruststream_lapin::prelude::*;
+/// use serde::{Deserialize, Serialize};
+///
+/// #[derive(Deserialize)]
+/// struct Stock {
+///     available: bool,
+/// }
+///
+/// #[derive(Serialize, Outgoing)]
+/// #[outgoing(name = "inventory.check", response = Stock)]
+/// struct CheckStock<'a> {
+///     sku: &'a str,
+/// }
+///
+/// /// Sends the question, records the order as waiting, then reads the answer.
+/// async fn reserve<P: Requester>(inventory: &P, sku: &str) -> bool {
+///     let Ok(sent) = inventory.message(&CheckStock { sku }).request().await else {
+///         return false;
+///     };
+///     tracing::info!(sku, "waiting for the inventory");
+///     sent.response().await.is_ok_and(|stock| stock.available)
+/// }
+/// ```
+pub struct LapinPendingResponse {
+    awaited: Awaited,
+    exchange: Arc<str>,
+    routing_key: Box<str>,
+    timeout: Duration,
+    until: Option<Instant>,
+}
 
-        #[cfg(feature = "testing")]
-        conn.routes().published(&self.options.exchange, msg.name());
-        // The confirm is not awaited: the reply is the answer.
-        let _confirm = replies
-            .channel()
-            .basic_publish(
-                exchange,
-                routing_key,
-                BasicPublishOptions::default(),
-                msg.payload(),
-                properties,
-            )
-            .await
-            .map_err(AmqpError::publish)?;
+impl Debug for LapinPendingResponse {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LapinPendingResponse")
+            .field("exchange", &self.exchange)
+            .field("routing_key", &self.routing_key)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
+}
 
-        timeout_future(timeout, pending.answer())
-            .await
-            .unwrap_or(Err(AmqpError::RequestTimeout(timeout)))
+impl PendingResponse for LapinPendingResponse {
+    type Response = LapinMessage;
+    type Error = AmqpError;
+
+    /// Waits for the response until the time of the request runs out, which is logged as a
+    /// warning of the target `ruststream_lapin`. A response that is already here is returned even
+    /// past that time.
+    async fn wait(mut self) -> Result<LapinMessage, NoResponse<AmqpError>> {
+        let answer = self.awaited.answer();
+        let answered = match self.until {
+            Some(until) => {
+                let Ok(answered) = timeout_at(until, answer).await else {
+                    let waited = self.timeout + until.elapsed();
+                    warn_out_of_time(NO_RESPONSE, &self.exchange, &self.routing_key, waited);
+                    return Err(NoResponse::TimedOut);
+                };
+                answered
+            }
+            None => answer.await,
+        };
+        answered.map_err(NoResponse::Failed)
+    }
+
+    fn time_left(&self) -> Duration {
+        self.until.map_or(Duration::MAX, |until| {
+            until.saturating_duration_since(Instant::now())
+        })
     }
 }
 
@@ -375,7 +607,9 @@ mod tests {
     use futures::future::join_all;
     use lapin::options::QueueDeclareOptions;
     use lapin::types::FieldTable;
-    use ruststream::{Broker, ConnectedBroker, OutgoingMessage, RequestReply};
+    use ruststream::{
+        Broker, ConnectedBroker, FromFramework, OutgoingMessage, RequestReply, Requester,
+    };
     use tokio::time::timeout;
 
     use super::{LapinRequest, Link};
@@ -484,6 +718,35 @@ mod tests {
             !Arc::ptr_eq(&stale, &fresh),
             "the closed table stayed in use"
         );
+        connected.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sent_request_dropped_without_waiting_leaves_no_entry() {
+        let Ok(url) = env::var("AMQP_TEST_URL") else {
+            assert!(
+                env::var_os("RUSTSTREAM_REQUIRE_LIVE").is_none(),
+                "AMQP_TEST_URL is unset"
+            );
+            return;
+        };
+        let connected = LapinBroker::new(url).connect().await.expect("connect");
+        let requester = connected.requester(LapinRequest::default());
+        let sent = requester
+            .send_request(
+                OutgoingMessage::new("ruststream-req.nobody", b"ask"),
+                None,
+                None,
+                FromFramework::__VALUE,
+            )
+            .await
+            .expect("sent");
+        let channel = requester.state.live().expect("the channel is open");
+        assert_eq!(channel.waiting(), 1, "a sent request waits in the table");
+
+        drop(sent);
+
+        assert_eq!(channel.waiting(), 0, "a dropped request left its entry");
         connected.shutdown().await.expect("shutdown");
     }
 }

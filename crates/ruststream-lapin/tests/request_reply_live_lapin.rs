@@ -19,7 +19,8 @@ use lapin::options::{
     QueueBindOptions, QueueDeclareOptions, QueueDeleteOptions,
 };
 use lapin::{BasicProperties, Channel, Connection, ConnectionProperties, Consumer, ExchangeKind};
-use ruststream::{ConnectedBroker, OutgoingMessage, Settle, Subscriber};
+use ruststream::runtime::RequestError;
+use ruststream::{ConnectedBroker, FromFramework, OutgoingMessage, Settle, Subscriber};
 use ruststream_lapin::prelude::*;
 use ruststream_lapin::{AmqpError, LapinMessage, LapinRequester};
 use serde::{Deserialize, Serialize};
@@ -27,7 +28,9 @@ use tokio::runtime;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::timeout as timeout_future;
+use tracing::subscriber::set_default;
 
+use crate::request_reply_lapin::Warnings;
 use crate::{live, proxy};
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -278,7 +281,10 @@ struct Silent {
 
 impl Silent {
     async fn open(url: &str, name: &str) -> Self {
-        let name = format!("ruststream-rpc.{name}-{}", process::id());
+        Self::open_as(url, format!("ruststream-rpc.{name}-{}", process::id())).await
+    }
+
+    async fn open_as(url: &str, name: String) -> Self {
         let connection = Connection::connect(url, ConnectionProperties::default())
             .await
             .expect("responder connect");
@@ -404,6 +410,45 @@ async fn the_reply_channel_closes_with_its_last_holder() {
     }
 }
 
+// A request whose time runs out before it could be sent says which one it was, like one that was
+// sent and not answered. The server's answers are held back, so the reply channel never opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_not_sent_in_time_says_which_one_in_a_warning() {
+    let Some(url) = amqp_url() else { return };
+    let proxy = proxy::Proxy::new(&url).await;
+    let connected = LapinBroker::new(proxy.url.clone())
+        .connect()
+        .await
+        .expect("connect");
+    let requester = connected.requester(LapinRequest::default());
+    let warnings = Warnings::default();
+
+    proxy.hold_replies();
+    let logging = set_default(warnings.clone());
+    let outcome = requester
+        .send_request(
+            OutgoingMessage::new("rs.never-sent", b"ask"),
+            None,
+            Some(Duration::from_millis(300)),
+            FromFramework::__VALUE,
+        )
+        .await;
+    drop(logging);
+    proxy.release_replies();
+
+    assert!(
+        matches!(outcome, Err(AmqpError::RequestTimeout(_))),
+        "{outcome:?}"
+    );
+    warnings.assert_one(&[
+        "message=the request was not sent in time",
+        r#"exchange="""#,
+        r#"routing_key="rs.never-sent""#,
+        "waited=",
+    ]);
+    connected.shutdown().await.expect("shutdown");
+}
+
 // A request in flight must not outlive the broker, with and without recovery.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_request_waiting_for_its_reply_ends_when_the_broker_shuts_down() {
@@ -524,4 +569,87 @@ async fn a_closed_channel_ends_every_request_waiting_on_it() {
         connected.shutdown().await.expect("shutdown");
         silent.close().await;
     }
+}
+
+#[derive(Serialize, Outgoing)]
+#[outgoing(name = "ruststream-rpc.sent", response = Stock)]
+struct SentAsk {
+    sku: String,
+}
+
+fn sent_ask() -> SentAsk {
+    SentAsk {
+        sku: "widget".to_owned(),
+    }
+}
+
+#[derive(Serialize, Outgoing)]
+#[outgoing(name = "ruststream-rpc.sent-refused", response = Stock)]
+struct RefusedAsk {
+    sku: String,
+}
+
+// A sent request ends with the broker, and the options of the call reach the server with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sent_request_carries_its_options_and_ends_when_the_broker_shuts_down() {
+    let Some(url) = amqp_url() else { return };
+    let mut silent = Silent::open_as(&url, "ruststream-rpc.sent".to_owned()).await;
+    let connected = LapinBroker::new(url.clone())
+        .connect()
+        .await
+        .expect("connect");
+    let requester = connected.requester(Request::default());
+
+    let sent = requester
+        .message(&sent_ask())
+        .priority(7)
+        .request()
+        .await
+        .expect("sent");
+    let request = silent.arrived().await;
+    assert_eq!(*request.properties.priority(), Some(7));
+    assert_eq!(*request.properties.delivery_mode(), Some(1));
+
+    connected.shutdown().await.expect("shutdown");
+    let outcome = timeout_future(PROMPT, sent.response())
+        .await
+        .expect("the request must not wait out its time");
+    assert!(
+        matches!(outcome, Err(RequestError::Failed(AmqpError::Closed { .. }))),
+        "{:?}",
+        outcome.err()
+    );
+    silent.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_with_a_reply_header_of_its_own_never_reaches_the_server() {
+    let Some(url) = amqp_url() else { return };
+    let mut silent = Silent::open_as(&url, "ruststream-rpc.sent-refused".to_owned()).await;
+    let connected = LapinBroker::new(url.clone())
+        .connect()
+        .await
+        .expect("connect");
+    let requester = connected.requester(Request::default());
+
+    for name in ["correlation-id", "reply-to"] {
+        let mut headers = HeaderMap::new();
+        headers.insert(name, "mine");
+        let outcome = requester
+            .message(&RefusedAsk {
+                sku: "widget".to_owned(),
+            })
+            .with_headers(headers)
+            .request()
+            .await
+            .map(drop);
+        assert!(
+            matches!(&outcome, Err(RequestError::NotSent(error)) if error.to_string().contains(name)),
+            "{name}: {outcome:?}"
+        );
+    }
+    let nothing = timeout_future(Duration::from_millis(500), silent.requests.next()).await;
+    assert!(nothing.is_err(), "a refused request reached the queue");
+    connected.shutdown().await.expect("shutdown");
+    silent.close().await;
 }

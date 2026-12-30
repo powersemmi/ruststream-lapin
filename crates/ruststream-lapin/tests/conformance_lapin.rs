@@ -26,6 +26,7 @@ use ruststream::conformance::harness::InProcessBroker;
 use ruststream::conformance::helpers::unique_subject;
 use ruststream::conformance::in_process::{self, Refusal};
 use ruststream::conformance::message_shape::{self, OptionCases};
+use ruststream::conformance::requests::{self, Requests, Responds, SendsRequests, SuiteNames};
 use ruststream::conformance::{capabilities, harness, lifecycle, retry, settlement};
 use ruststream::testing::Backlog;
 use ruststream::{Bytes, HeaderMap, IncomingMessage, Name};
@@ -34,6 +35,9 @@ use ruststream_lapin::{
     LapinPublishOptions, LapinRequest, PARTITION_KEY_HEADER, PRIORITY_HEADER, RabbitQueue,
     RabbitQuorumQueue,
 };
+
+use ruststream::runtime::App;
+use ruststream_lapin::prelude::{AppInfo, RustStream, ToRequester, subscriber};
 
 use crate::live;
 
@@ -501,5 +505,67 @@ async fn passes_shutdown_flushes() {
         |connected| connected.publisher(LapinPublish::default().confirms()),
         Backlog::Delivered,
     )
+    .await;
+}
+
+#[allow(clippy::redundant_closure, clippy::redundant_closure_for_method_calls)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_process_passes_requester() {
+    capabilities::requester(
+        in_process,
+        |name| RabbitQueue::new(name),
+        |connected| connected.requester(LapinRequest::default()),
+        |connected| connected.publisher(LapinPublish::default()),
+    )
+    .await;
+}
+
+#[allow(clippy::redundant_closure, clippy::redundant_closure_for_method_calls)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passes_requester() {
+    let Some(url) = amqp_url() else { return };
+    capabilities::requester(
+        move || LapinBroker::new(url.clone()).declare_topology(true),
+        conformance_queue,
+        |connected| connected.requester(LapinRequest::default()),
+        |connected| connected.publisher(LapinPublish::default()),
+    )
+    .await;
+}
+
+/// The service the request suite drives: one handler sends requests, another responds.
+fn requests_app(
+    broker: LapinBroker,
+    names: &SuiteNames,
+    requesting: SendsRequests,
+    responding: Responds,
+) -> impl App + use<> {
+    RustStream::new(AppInfo::new("requests", "0.1.0")).with_broker(broker, |b| {
+        b.include(subscriber(conformance_queue(names.orders()), requesting).build())
+            .out(Requests, LapinRequest::default())
+            .include(
+                subscriber(conformance_queue(names.requests()), responding)
+                    .reply()
+                    .to(names.unrouted().to_owned())
+                    .build(),
+            )
+            .out_reply(LapinPublish::default())
+            .transform(ToRequester)
+    })
+}
+
+#[test]
+fn in_process_passes_requests() {
+    requests::in_process::<LapinBroker, _, _>(|names, requesting, responding| {
+        requests_app(LapinBroker::new(URI), &names, requesting, responding)
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passes_requests() {
+    let Some(url) = amqp_url() else { return };
+    requests::live::<LapinBroker, _, _>(|names, requesting, responding| {
+        requests_app(live_broker(&url), &names, requesting, responding)
+    })
     .await;
 }

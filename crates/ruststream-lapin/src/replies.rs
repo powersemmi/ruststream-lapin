@@ -27,6 +27,19 @@ use crate::recovery::RecoveringConsumer;
 /// The pseudo-queue `RabbitMQ` rewrites per-request for direct reply-to.
 pub(crate) const REPLY_TO: &str = "amq.rabbitmq.reply-to";
 
+/// The `correlation-id` of request number `number`.
+pub(crate) fn correlation_id(number: u64) -> ShortString {
+    ShortString::from(format!("rs-{number}"))
+}
+
+/// The number [`correlation_id`] wrote into `id`, and `None` for any other text.
+fn request_number(id: &str) -> Option<u64> {
+    let digits = id.strip_prefix("rs-")?;
+    let canonical = digits.bytes().all(|byte| byte.is_ascii_digit())
+        && (digits == "0" || !digits.starts_with('0'));
+    canonical.then(|| digits.parse().ok()).flatten()
+}
+
 /// How one request ends.
 pub(crate) type Answer = Result<LapinMessage, AmqpError>;
 
@@ -50,7 +63,7 @@ impl Ended {
 
 #[derive(Debug)]
 enum Waiting {
-    Open(HashMap<String, oneshot::Sender<Answer>>),
+    Open(HashMap<u64, oneshot::Sender<Answer>>),
     Closed(Ended),
 }
 
@@ -133,26 +146,26 @@ impl ReplyChannel {
         &self.channel
     }
 
-    /// Enters a request under `correlation_id`, unless the table is closed.
-    pub(crate) fn wait(self: &Arc<Self>, correlation_id: &str) -> Result<PendingReply, Ended> {
+    /// Enters request number `number`, unless the table is closed.
+    pub(crate) fn wait(self: &Arc<Self>, number: u64) -> Result<PendingReply, Ended> {
         let (sender, receiver) = oneshot::channel();
         match &mut *self.lock() {
             Waiting::Open(requests) => {
-                requests.insert(correlation_id.to_owned(), sender);
+                requests.insert(number, sender);
             }
             Waiting::Closed(ended) => return Err(ended.clone()),
         }
         Ok(PendingReply {
             replies: Arc::clone(self),
-            correlation_id: correlation_id.to_owned(),
+            number,
             receiver,
             answered: false,
         })
     }
 
-    fn take(&self, correlation_id: &str) -> Option<oneshot::Sender<Answer>> {
+    fn take(&self, number: u64) -> Option<oneshot::Sender<Answer>> {
         match &mut *self.lock() {
-            Waiting::Open(requests) => requests.remove(correlation_id),
+            Waiting::Open(requests) => requests.remove(&number),
             Waiting::Closed(_) => None,
         }
     }
@@ -199,7 +212,7 @@ impl ReplyChannel {
 pub(crate) struct PendingReply {
     /// Holds the channel open: the reply can only arrive there.
     replies: Arc<ReplyChannel>,
-    correlation_id: String,
+    number: u64,
     receiver: oneshot::Receiver<Answer>,
     /// The table let go of the entry before the answer was read.
     answered: bool,
@@ -226,7 +239,7 @@ impl Drop for PendingReply {
     fn drop(&mut self) {
         // An answered request costs no second lock: whoever answered it removed the entry.
         if !self.answered {
-            drop(self.replies.take(&self.correlation_id));
+            drop(self.replies.take(self.number));
         }
     }
 }
@@ -299,7 +312,7 @@ async fn dispatch_replies(
             tracing::debug!("dropping direct reply-to delivery without a correlation-id");
             continue;
         };
-        match replies.take(correlation_id) {
+        match request_number(correlation_id).and_then(|number| replies.take(number)) {
             // The receiver may have timed out concurrently; nothing to do then.
             Some(sender) => drop(sender.send(Ok(LapinMessage::from_delivery_no_ack(delivery)))),
             None => {
