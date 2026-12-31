@@ -11,7 +11,7 @@ use tokio::time::interval;
 
 use serde::{Deserialize, Serialize};
 
-use ruststream::runtime::PublishError;
+use ruststream::runtime::{Bindable, PublishError};
 use ruststream_lapin::AmqpError;
 use ruststream_lapin::LapinPublisher;
 use ruststream_lapin::prelude::*;
@@ -46,19 +46,20 @@ async fn heartbeat(publisher: LapinPublisher) {
     }
 }
 
+fn service(broker: Bindable<LapinBroker>) -> impl App<State = ()> {
+    RustStream::new(AppInfo::new("orders", "0.1.0")).with_broker(broker, |b| {
+        // The task keeps its publisher past the service's shutdown.
+        b.after_startup(Publish::default(), async move |publisher| {
+            tokio::spawn(heartbeat(publisher));
+            Ok::<_, Infallible>(())
+        })
+        .include(place)
+    })
+}
+
 #[ruststream::app]
 fn app() -> impl App<State = ()> {
-    RustStream::new(AppInfo::new("orders", "0.1.0")).with_broker(
-        LapinBroker::new("amqp://localhost:5672"),
-        |b| {
-            // The task keeps its publisher past the service's shutdown.
-            b.after_startup(Publish::default(), async move |publisher| {
-                tokio::spawn(heartbeat(publisher));
-                Ok::<_, Infallible>(())
-            })
-            .include(place)
-        },
-    )
+    service(LapinBroker::new("amqp://localhost:5672").bindable())
 }
 // --8<-- [end:app]
 
@@ -85,22 +86,16 @@ mod tests {
     use ruststream_lapin::prelude::*;
     use tokio::time::timeout;
 
-    use super::{Heartbeat, app, heartbeat};
+    use super::{Heartbeat, heartbeat, service};
 
     #[tokio::test]
     async fn a_publisher_kept_past_shutdown_reports_closed() -> Result<(), Box<dyn Error>> {
-        let mut kept = None;
-        let tb = TestApp::with_state(app(), |brokers| {
-            kept = Some(
-                brokers
-                    .broker::<LapinBroker>()
-                    .publisher(Publish::default()),
-            );
-        })
-        .await?;
+        let broker = LapinBroker::new("amqp://localhost:5672").bindable();
+        let kept = broker.bind(Publish::default());
+        let tb = TestApp::start(service(broker)).await?;
+        let publisher = kept.live().await?;
         tb.shutdown().await?;
 
-        let publisher = kept.ok_or("the state builder ran")?;
         let late = publisher
             .message(&Heartbeat {
                 service: "orders".to_owned(),
@@ -122,18 +117,12 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn only_a_closed_connection_ends_the_heartbeat() -> Result<(), Box<dyn Error>> {
-        let mut kept = None;
-        let tb = TestApp::with_state(app(), |brokers| {
-            // An exchange name is a short string, so the client refuses every beat sent to
-            // this one.
-            kept = Some(
-                brokers
-                    .broker::<LapinBroker>()
-                    .publisher(Publish::default().exchange("x".repeat(256))),
-            );
-        })
-        .await?;
-        let beats = tokio::spawn(heartbeat(kept.ok_or("the state builder ran")?));
+        let broker = LapinBroker::new("amqp://localhost:5672").bindable();
+        // An exchange name is a short string, so the client refuses every beat sent to
+        // this one.
+        let kept = broker.bind(Publish::default().exchange("x".repeat(256)));
+        let tb = TestApp::start(service(broker)).await?;
+        let beats = tokio::spawn(heartbeat(kept.live().await?));
 
         // Three beats' worth of time, one tick at a time.
         for _ in 0..3 {

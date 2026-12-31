@@ -73,36 +73,28 @@ impl MessageHeaders for Payment {
 #[cfg(test)]
 mod tests {
     use std::error::Error;
-    use std::time::Duration;
 
+    use futures::future::try_join_all;
     use ruststream::testing::TestApp;
     use ruststream_lapin::prelude::*;
 
     use super::{Payment, app};
 
-    // The harness's own publish waits for each reaction, so the test publishes through a bare
-    // publisher: the three payments are on the queue together, and the batch takes all of them.
+    // Three publishes in flight at once: the payments are on the queue together, and the batch
+    // takes all of them.
     #[tokio::test(start_paused = true)]
     async fn payments_waiting_together_settle_in_one_batch() -> Result<(), Box<dyn Error>> {
-        let mut publisher = None;
-        let tb = TestApp::with_state(app(), |brokers| {
-            publisher = Some(
-                brokers
-                    .broker::<LapinBroker>()
-                    .publisher(Publish::default()),
-            );
-        })
+        let tb = TestApp::start(app()).await?;
+        let broker = tb.broker::<LapinBroker>();
+        let payments = [1, 2, 3].map(|id| Payment { id, cents: 100 });
+        try_join_all(
+            payments
+                .iter()
+                .map(|payment| broker.message(payment).publish()),
+        )
         .await?;
-        let publisher = publisher.ok_or("the state builder ran")?;
-        for id in 1..=3 {
-            publisher
-                .message(&Payment { id, cents: 100 })
-                .publish()
-                .await?;
-        }
-        tb.advance(Duration::from_millis(200)).await?;
 
-        tb.broker::<LapinBroker>()
+        broker
             .subscriber("payments")
             .assert_called_once()
             .assert_batch_sizes(&[3])
