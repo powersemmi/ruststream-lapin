@@ -19,7 +19,7 @@ authors = ["RustStream contributors"]
 [workspace.dependencies]
 ruststream-lapin = { path = "crates/ruststream-lapin" }
 
-ruststream = { version = "0.8.1", default-features = false, features = ["tokio"] }
+ruststream = { version = "0.8.2", default-features = false, features = ["tokio"] }
 allocation-counter = "0.8.1"
 
 # Below 4.13, `wait_for_confirms` never returns once another publish follows the one it waits for.

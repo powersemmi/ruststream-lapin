@@ -116,6 +116,7 @@ impl fmt::Debug for LapinSubscriber {
 impl Subscriber for LapinSubscriber {
     type Message = LapinMessage;
     type Error = AmqpError;
+    const DELIVERS_BATCHES: bool = true;
 
     /// Streams deliveries as they arrive; the stream ends when the consumer is cancelled or the
     /// connection fails permanently. Recoverable disconnects pause delivery until Lapin resumes.
