@@ -129,9 +129,9 @@ async fn review_payout(payout: &Payout) -> HandlerOutcome {
 // --8<-- [end:dead_letters]
 
 // --8<-- [start:app]
-fn service(broker: LapinBroker) -> impl App<State = Clients> {
+fn service(broker: LapinBroker, clients: Clients) -> impl App<State = Clients> {
     RustStream::new(AppInfo::new("refunds", "0.1.0"))
-        .on_startup(async move |()| Ok::<_, Infallible>(Clients::default()))
+        .on_startup(async move |()| Ok::<_, Infallible>(clients))
         .with_broker(broker, |b| {
             // The queue moves a dropped refund here: this becomes its dead-letter route.
             b.include(process_refund)
@@ -147,7 +147,8 @@ fn service(broker: LapinBroker) -> impl App<State = Clients> {
 
 #[ruststream::app]
 fn app() -> impl App<State = Clients> {
-    service(LapinBroker::new("amqp://localhost:5672").declare_topology(true))
+    let broker = LapinBroker::new("amqp://localhost:5672").declare_topology(true);
+    service(broker, Clients::default())
 }
 // --8<-- [end:app]
 
@@ -161,6 +162,14 @@ mod tests {
     use ruststream_lapin::prelude::*;
 
     use super::{BACKOFF, Clients, Payout, Processor, Refund, app, service};
+
+    /// The production service on a card processor of the test's own.
+    fn service_with(clients: Clients) -> impl App<State = Clients> {
+        service(
+            LapinBroker::new("amqp://localhost:5672").declare_topology(true),
+            clients,
+        )
+    }
 
     fn refund(id: u64) -> Refund {
         Refund {
@@ -181,7 +190,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_busy_processor_is_asked_again_after_the_backoff() -> Result<(), Box<dyn Error>> {
-        let tb = TestApp::with_state(app(), |_| with_processor(1, false)).await?;
+        let tb = TestApp::start(service_with(with_processor(1, false))).await?;
 
         tb.broker::<LapinBroker>()
             .message(&refund(1))
@@ -240,7 +249,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_busy_processor_does_not_spend_the_payout_cap() -> Result<(), Box<dyn Error>> {
         // Busy more often than the five deliveries the queue allows.
-        let tb = TestApp::with_state(app(), |_| with_processor(7, false)).await?;
+        let tb = TestApp::start(service_with(with_processor(7, false))).await?;
         let payout = Payout {
             id: 5,
             card: "4242".to_owned(),
@@ -274,7 +283,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_quorum_queue_moves_a_spent_payout_itself() -> Result<(), Box<dyn Error>> {
-        let tb = TestApp::with_state(app(), |_| with_processor(0, true)).await?;
+        let tb = TestApp::start(service_with(with_processor(0, true))).await?;
         let payout = Payout {
             id: 4,
             card: "4242".to_owned(),
@@ -304,7 +313,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_quorum_cap_needs_a_service_that_declares_its_queue() {
-        let started = TestApp::start(service(LapinBroker::new("amqp://localhost:5672"))).await;
+        let started = TestApp::start(service(
+            LapinBroker::new("amqp://localhost:5672"),
+            Clients::default(),
+        ))
+        .await;
 
         let refused = started.err().map(|err| err.to_string()).unwrap_or_default();
         assert!(refused.contains("declare_topology(true)"), "{refused}");
