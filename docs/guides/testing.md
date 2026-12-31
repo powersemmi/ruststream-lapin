@@ -87,6 +87,28 @@ The copy is the broker's, so `published` shows the test's own message alone.
 Each held delivery is recorded as `Outcome::Nack`.
 After three holds the handler gives up with `drop()`, recorded as `Outcome::Drop`, and the queue moves the payment to `card-payments.review`.
 
+## A stand-in for another service {/* #stand-ins */}
+
+<Tabs groupId="api">
+<TabItem value="macros" label="Macros">
+
+```rust title="src/main.rs" reference="examples/guide/rpc.rs#stand_in"
+```
+
+</TabItem>
+<TabItem value="manual" label="Manual">
+
+```rust title="src/main.rs" reference="examples/manual/guide/rpc.rs#stand_in"
+```
+
+</TabItem>
+</Tabs>
+
+The orders service of [Request and reply](rpc.md) asks an inventory service for stock before it accepts an order.
+The test runs the orders service without it, with a [stand-in](https://powersemmi.github.io/ruststream/latest/components/application/testing/stand-ins/) in its place.
+[`TestApp::with`](api:ruststream::testing::TestApp::with) starts the orders router beside the stand-in, and [`respond`](api:ruststream::testing::BrokerStandIns::respond) answers each request the way `ToRequester` does.
+This stand-in has five of each item, so an order of two is accepted and an order of eight is dropped.
+
 ## What the in-process RabbitMQ models
 
 The in-process RabbitMQ reads the broker's settings and the descriptors of the routes, the same ones the server sees.

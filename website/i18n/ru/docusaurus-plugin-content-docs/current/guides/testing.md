@@ -87,6 +87,28 @@ URI разбирается так же, как при настоящем сое�
 Каждая отложенная доставка записывается как `Outcome::Nack`.
 После трёх отсрочек обработчик сдаётся и отвечает `drop()`, это записывается как `Outcome::Drop`, а очередь переносит платёж в `card-payments.review`.
 
+## Подставной подписчик вместо другого сервиса {/* #stand-ins */}
+
+<Tabs groupId="api">
+<TabItem value="macros" label="Macros">
+
+```rust title="src/main.rs" reference="examples/guide/rpc.rs#stand_in"
+```
+
+</TabItem>
+<TabItem value="manual" label="Manual">
+
+```rust title="src/main.rs" reference="examples/manual/guide/rpc.rs#stand_in"
+```
+
+</TabItem>
+</Tabs>
+
+Сервис заказов из руководства [Запрос и ответ](rpc.md) спрашивает у сервиса склада, есть ли товар, прежде чем принять заказ.
+Тест запускает сервис заказов без склада: его место занимает [подставной подписчик](https://powersemmi.github.io/ruststream/latest/components/application/testing/stand-ins/).
+[`TestApp::with`](api:ruststream::testing::TestApp::with) запускает роутер заказов вместе с подставным подписчиком, а [`respond`](api:ruststream::testing::BrokerStandIns::respond) отвечает на каждый запрос так же, как `ToRequester`.
+У этого подставного склада по пять штук каждого товара, поэтому заказ на две штуки принимается, а заказ на восемь отбрасывается.
+
 ## Что моделирует RabbitMQ внутри процесса
 
 RabbitMQ внутри процесса читает настройки брокера и дескрипторы маршрутов - те же, что видит сервер.

@@ -88,6 +88,28 @@ URI 会像建立连接时那样被解析，但从不拨号。
 每次被暂缓的投递都记录为 `Outcome::Nack`。
 暂缓三次之后，处理器用 `drop()` 放弃，记录为 `Outcome::Drop`，队列把付款移到 `card-payments.review`。
 
+## 用替身代替另一个服务 {/* #stand-ins */}
+
+<Tabs groupId="api">
+<TabItem value="macros" label="Macros">
+
+```rust title="src/main.rs" reference="examples/guide/rpc.rs#stand_in"
+```
+
+</TabItem>
+<TabItem value="manual" label="Manual">
+
+```rust title="src/main.rs" reference="examples/manual/guide/rpc.rs#stand_in"
+```
+
+</TabItem>
+</Tabs>
+
+[请求与回复](rpc.md)中的订单服务在接受订单之前，先向库存服务询问是否有货。
+测试在没有库存服务的情况下运行订单服务：由一个[替身订阅者](https://powersemmi.github.io/ruststream/latest/components/application/testing/stand-ins/)顶替它的位置。
+[`TestApp::with`](api:ruststream::testing::TestApp::with) 把订单路由器和替身一起启动，[`respond`](api:ruststream::testing::BrokerStandIns::respond) 按 `ToRequester` 的方式回复每个请求。
+这个替身库存中每种商品有五件，所以两件的订单被接受，八件的订单被丢弃。
+
 ## 进程内 RabbitMQ 模拟了什么 {/* #what-the-in-process-rabbitmq-models */}
 
 进程内 RabbitMQ 读取 Broker 的设置和各路由的描述符，与服务器看到的是同一份。

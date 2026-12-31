@@ -180,7 +180,7 @@ mod tests {
     use ruststream::testing::TestApp;
     use ruststream_lapin::prelude::*;
 
-    use super::{MAX_WAITS, Order, RETRY, app, orders};
+    use super::{CheckStock, MAX_WAITS, Order, RETRY, Stock, app, orders};
 
     /// The orders service alone, as it is deployed: nobody answers on `inventory.check`.
     fn orders_alone() -> RustStream {
@@ -236,6 +236,36 @@ mod tests {
         tb.shutdown().await?;
         Ok(())
     }
+
+    // --8<-- [start:stand_in]
+    #[tokio::test]
+    async fn a_stand_in_answers_for_the_inventory_service() -> Result<(), Box<dyn Error>> {
+        let tb = TestApp::with(orders_alone(), |stand_ins| {
+            stand_ins
+                .broker::<LapinBroker>()
+                .respond("inventory.check", |request: &CheckStock| Stock {
+                    sku: request.sku.clone(),
+                    available: request.quantity <= 5,
+                });
+        })
+        .await?;
+        let broker = tb.broker::<LapinBroker>();
+
+        broker.message(&order(1, 2)).to("orders").publish().await?;
+        broker
+            .subscriber("orders")
+            .assert_called_once()
+            .settled(HandlerOutcome::ack());
+
+        broker.message(&order(2, 8)).to("orders").publish().await?;
+        broker
+            .subscriber("orders")
+            .assert_called(2)
+            .settled(HandlerOutcome::drop());
+        tb.shutdown().await?;
+        Ok(())
+    }
+    // --8<-- [end:stand_in]
 
     #[tokio::test(start_paused = true)]
     async fn an_unanswered_order_asks_again_later() -> Result<(), Box<dyn Error>> {
