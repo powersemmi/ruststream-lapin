@@ -91,9 +91,12 @@ A RustStream responder with `ToRequester` answers a requester written with anoth
 
 ## Testing
 
-An in-process RabbitMQ belongs to the app that connected it, so the requester and the responder must run in one app to talk.
-The tests start the example's app, which mounts both routers, and check that an order in stock is accepted and one out of stock is dropped.
-The other two mount the orders router alone, with a paused clock: nobody answers, the request times out, and the order asks again later.
+An in-process RabbitMQ belongs to the app that connected it, so whatever answers a request in a test runs inside that app.
+The example's app mounts both routers.
+The first two tests start it and check that an order in stock is accepted and one out of stock is dropped.
+
+The third test runs the orders service without the inventory service, with [a stand-in](testing.md#stand-ins) answering in its place.
+The other two tests mount the orders router with nothing beside it, on a paused clock: nobody answers, the request times out, and the order asks again later.
 The last one advances the clock through every wait and finds the order in `orders.dead`.
 The in-process RabbitMQ gives every request its own reply address and correlates the reply, as the server does.
 [Testing a RabbitMQ service](testing.md) covers the harness.
